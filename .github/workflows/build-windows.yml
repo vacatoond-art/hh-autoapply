@@ -1,0 +1,38 @@
+# Собирает HHAutoApply.exe на серверах GitHub при каждом изменении ветки main
+# (или вручную: вкладка Actions → "Build Windows app" → Run workflow).
+# Готовый архив — в разделе Artifacts у запуска.
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest pillow
+      - name: Tests
+        run: python -m pytest -q tests
+      - name: Icon
+        run: python make_icon.py
+      - name: Build
+        run: >
+          pyinstaller --noconfirm --clean --windowed
+          --name HHAutoApply --icon icon.ico --add-data "icon.ico;."
+          --collect-all playwright app.py
+      - name: Zip
+        run: Compress-Archive -Path dist/HHAutoApply -DestinationPath HHAutoApply-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HHAutoApply-windows
+          path: HHAutoApply-windows.zip
