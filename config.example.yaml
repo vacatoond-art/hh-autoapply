@@ -1,0 +1,99 @@
+# Скопируй в config.yaml и заполни.
+
+# hh.ru или hh.kz — откуда логиниться и куда вести ссылки
+base_url: https://hh.kz
+
+# ── Поиски ──────────────────────────────────────────────────────────────
+# Самый удобный способ: на сайте hh настрой поиск со всеми фильтрами сайта
+# (город, опыт, график, зарплата, «только с зарплатой» и т.д.), скопируй URL
+# из адресной строки и вставь сюда. Можно несколько поисков.
+searches:
+  - url: "https://hh.kz/search/vacancy?text=python+разработчик&area=160&order_by=publication_time"
+    max_pages: 3          # ~20 вакансий на страницу
+  # - url: "https://hh.ru/search/vacancy?text=аналитик+данных&area=1&schedule=remote"
+  #   max_pages: 2
+
+# Каким резюме откликаться (кусок названия резюме). Пусто — по умолчанию hh.
+resume:
+  title: "Python"
+
+# ── Мои фильтры (проверяются на странице каждой вакансии) ────────────────
+filters:
+  salary:
+    # минимум НА РУКИ по валютам; валюта вакансии, которой нет в списке, отсеивается
+    min_by_currency:
+      KZT: 700000
+      RUR: 150000
+      USD: 1500
+    gross_to_net_ratio: 0.9     # «до вычета» × это = «на руки» (РФ ≈ 0.87, КЗ ≈ 0.9)
+    if_not_specified: allow     # allow — откликаться, если зп не указана; skip — пропускать
+    monthly_only: true          # пропускать «за час / за смену»
+
+  schedule_by_days: ["5/2"]     # пусто [] = любой. Варианты: "5/2", "2/2", "6/1", "4/3" ...
+  if_schedule_unknown: allow    # если график не указан
+
+  max_hours_per_day: 8          # пусто/null = не важно
+
+  work_time:                    # «хочу с 9 до 18 край»
+    earliest_start: "08:30"     # не раньше
+    latest_end: "18:00"         # не позже
+    if_unknown: allow           # время в вакансии часто не пишут; skip — будет строже
+
+  work_formats_allowed: []      # [] = любой; например ["удалённо", "гибрид"]
+
+  experience_exclude: []        # например ["более 6 лет"]
+
+  title_must_include_any: []    # например ["python", "backend"]
+  title_exclude: ["senior", "lead", "стажёр", "1с"]
+
+  description_must_include_any: []
+  description_exclude: ["холодные звонки", "сетевой маркетинг", "без оклада", "агент"]
+
+# ── Чёрный список (ещё пополняется кнопками и командами в Telegram) ─────
+blacklist:
+  companies: []                 # подстрока названия, регистр не важен: ["Рога и копыта"]
+  employer_ids: []              # id из ссылки hh.ru/employer/12345
+  vacancy_ids: []
+  title_words: []
+  description_words: []
+
+# ── Сопроводительные письма ─────────────────────────────────────────────
+letter:
+  send: required                # always — всегда; required — только если hh требует; never
+  mode: template                # template | llm (llm = Claude API, при ошибке — шаблон)
+  my_name: "Иван"
+  my_skills: ["Python", "Django", "FastAPI", "PostgreSQL", "Docker", "Redis", "Git"]
+  template: |
+    Здравствуйте!
+    Меня заинтересовала вакансия «{title}» в {company}. У меня есть практический опыт с {skills}.
+    Буду рад обсудить, чем могу быть полезен команде.
+    {name}
+  # для mode: llm
+  about: |
+    3 года бэкенд-разработки на Python: API на Django/FastAPI, PostgreSQL, Docker, CI/CD.
+  model: claude-haiku-5-5
+  anthropic_api_key: ""         # или переменная окружения ANTHROPIC_API_KEY
+
+# ── Telegram ───────────────────────────────────────────────────────────
+telegram:
+  bot_token: ""                 # от @BotFather
+  chat_id: ""                   # твой id (узнать у @userinfobot)
+  notify_skipped: summary       # summary — сводка после прохода; each — про каждую; none
+
+# ── Лимиты и поведение ─────────────────────────────────────────────────
+limits:
+  daily_max: 150                # у hh свой лимит ~200 откликов в сутки
+  per_run_max: 30
+  interval_minutes: 60          # пауза между проходами
+  delay_between_applies: [25, 70]
+
+browser:
+  headless: false               # с окном — чтобы можно было решить капчу
+  profile_dir: browser_profile  # здесь хранится вход в hh
+  delay_seconds: [4, 9]
+  captcha_wait_minutes: 15
+
+db_path: hh.db
+
+# Если hh поменял вёрстку — переопредели селектор тут (список ключей в hh_browser.py)
+selectors: {}
