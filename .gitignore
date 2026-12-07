@@ -10,3 +10,5 @@ hh.db
 browser_profile/
 screenshots/
 .pytest_cache/
+Output/
+version.txt

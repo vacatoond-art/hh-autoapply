@@ -10,6 +10,7 @@ import yaml
 
 APP_NAME = "HHAutoApply"
 APP_TITLE = "Автоотклик hh"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def app_dir() -> Path:
@@ -103,3 +104,44 @@ def resource(name: str) -> str:
     """Путь к файлу рядом с exe (PyInstaller) или со скриптом."""
     base = getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)
     return str(Path(base) / name)
+
+
+def app_version() -> str:
+    try:
+        with open(resource("version.txt"), encoding="utf-8") as f:
+            return f.read().strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+# ---------- автозапуск вместе с Windows ----------
+def autostart_supported() -> bool:
+    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+
+
+def autostart_command() -> str:
+    return f'"{sys.executable}" --tray'
+
+
+def autostart_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart(on: bool):
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+        if on:
+            winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, autostart_command())
+        else:
+            try:
+                winreg.DeleteValue(k, APP_NAME)
+            except OSError:
+                pass
