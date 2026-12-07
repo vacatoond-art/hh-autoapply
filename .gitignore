@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.spec
+icon.ico
+config.yaml
+hh.db
+browser_profile/
+screenshots/
+.pytest_cache/
