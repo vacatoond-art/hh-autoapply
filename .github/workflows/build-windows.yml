@@ -1,13 +1,15 @@
-# Собирает HHAutoApply.exe на серверах GitHub при каждом изменении ветки main
-# (или вручную: вкладка Actions → "Build Windows app" → Run workflow).
-# Готовый архив — в разделе Artifacts у запуска.
+# Собирает программу и установщик на серверах GitHub при каждом изменении ветки main
+# (или вручную: вкладка Actions → "Build Windows app" → Run workflow)
+# и выкладывает HHAutoApply-Setup.exe на страницу Releases.
 name: Build Windows app
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ["v*"]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -23,16 +25,47 @@ jobs:
           pip install -r requirements.txt pyinstaller pytest pillow
       - name: Tests
         run: python -m pytest -q tests
+      - name: Version
+        shell: pwsh
+        run: |
+          $v = "1.0.${{ github.run_number }}"
+          "APP_VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Set-Content -Path version.txt -Value $v -NoNewline -Encoding ascii
       - name: Icon
         run: python make_icon.py
       - name: Build
         run: >
           pyinstaller --noconfirm --clean --windowed
-          --name HHAutoApply --icon icon.ico --add-data "icon.ico;."
+          --name HHAutoApply --icon icon.ico
+          --add-data "icon.ico;." --add-data "version.txt;."
           --collect-all playwright app.py
-      - name: Zip
-        run: Compress-Archive -Path dist/HHAutoApply -DestinationPath HHAutoApply-windows.zip
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DMyAppVersion=$env:APP_VERSION" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path dist/HHAutoApply -DestinationPath HHAutoApply-portable.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: HHAutoApply-windows
-          path: HHAutoApply-windows.zip
+          name: HHAutoApply-${{ env.APP_VERSION }}
+          path: |
+            Output/HHAutoApply-Setup.exe
+            HHAutoApply-portable.zip
+      - name: Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VERSION }}
+          name: Автоотклик hh ${{ env.APP_VERSION }}
+          body: |
+            Скачай **HHAutoApply-Setup.exe** и запусти — программа установится сама (права администратора не нужны).
+            Обновление: просто установи поверх, настройки сохранятся.
+            HHAutoApply-portable.zip — версия без установки.
+          files: |
+            Output/HHAutoApply-Setup.exe
+            HHAutoApply-portable.zip
+          make_latest: true
