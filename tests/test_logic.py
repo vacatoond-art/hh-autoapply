@@ -1,0 +1,62 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from filters import Blacklist, evaluate  # noqa: E402
+from parsers import Vacancy, parse_salary, parse_schedule_days, parse_work_time  # noqa: E402
+
+F = {
+    "salary": {"min_by_currency": {"KZT": 700000, "RUR": 150000}, "gross_to_net_ratio": 0.9},
+    "schedule_by_days": ["5/2"],
+    "max_hours_per_day": 8,
+    "work_time": {"earliest_start": "08:30", "latest_end": "18:00"},
+    "title_exclude": ["senior"],
+    "description_exclude": ["холодные звонки"],
+}
+
+
+def make(**kw):
+    base = dict(id="1", url="u", title="Python разработчик", company="ТОО Ромашка",
+                salary_text="от 800 000 до 1 000 000 ₸ на руки",
+                info_text="График: 5/2\nРабочие часы: 8\nФормат работы: гибрид",
+                description="Работа с 9:00 до 18:00. Python, Django.")
+    base.update(kw)
+    return Vacancy(**base).enrich()
+
+
+def test_salary():
+    s = parse_salary("от 300 000 до 400 000 ₽ за месяц, до вычета налогов")
+    assert (s.frm, s.to, s.currency, s.gross) == (300000, 400000, "RUR", True)
+    s = parse_salary("до 500 000 ₸ на руки")
+    assert (s.frm, s.to, s.currency, s.gross) == (None, 500000, "KZT", False)
+    assert parse_salary("Уровень дохода не указан") is None
+    assert parse_salary("от 500 ₽ за час").period == "hour"
+
+
+def test_time():
+    assert parse_work_time("с 9 до 18") == (540, 1080)
+    assert parse_work_time("график 09:00–18:00") == (540, 1080)
+    assert parse_work_time("Режим работы: 8-17, пн-пт") == (480, 1020)
+    assert parse_work_time("опыт с 1 до 3 лет") is None
+    assert parse_schedule_days("График: 2/2, сменный") == ["2/2"]
+    assert parse_schedule_days("", "Пятидневка, офис") == ["5/2"]
+
+
+def test_pass():
+    ok, why, bad = evaluate(make(), F, Blacklist())
+    assert ok, bad
+    assert any("график 5/2" in x for x in why)
+
+
+def test_rejects():
+    assert not evaluate(make(description="с 10 до 19"), F, Blacklist())[0]
+    assert not evaluate(make(info_text="График: 2/2"), F, Blacklist())[0]
+    assert not evaluate(make(salary_text="от 500 000 ₸"), F, Blacklist())[0]
+    # 750к до вычета × 0.9 = 675к < 700к
+    assert not evaluate(make(salary_text="750 000 ₸ до вычета налогов"), F, Blacklist())[0]
+    assert not evaluate(make(title="Senior Python"), F, Blacklist())[0]
+    assert not evaluate(make(description="холодные звонки с 9 до 18"), F, Blacklist())[0]
+    bl = Blacklist(companies={"ромашка"})
+    ok, _, bad = evaluate(make(), F, bl)
+    assert not ok and "ЧС" in bad[0]
