@@ -18,7 +18,8 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
-from PySide6.QtCore import QLockFile, QObject, QThread, QTime, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QObject, QThread, QTime, QTimer, QUrl, Qt, Signal
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -34,6 +35,8 @@ from storage import Store
 from telegram_bot import TG, get_me
 
 log = logging.getLogger("app")
+IPC_NAME = "HHAutoApply-ipc"
+MUTEX_NAME = "HHAutoApplyMutex"   # по нему установщик понимает, что программа запущена
 
 STATUS_RU = {"applied": "✅ Откликнулся", "manual": "✋ Вручную", "skipped": "⏭ Пропущено",
              "failed": "⚠️ Ошибка", "dry": "🧪 Тест"}
@@ -263,7 +266,7 @@ class MainWindow(QMainWindow):
         self.quitting = False
         self.tray_hint_shown = False
 
-        self.setWindowTitle(appconfig.APP_TITLE)
+        self.setWindowTitle(f"{appconfig.APP_TITLE} {appconfig.app_version()}")
         self.setWindowIcon(make_icon())
         self.resize(980, 720)
         self._build()
@@ -698,6 +701,18 @@ class MainWindow(QMainWindow):
         fl.addRow("Ждать решения капчи:", self.sp_captcha)
         lay.addWidget(g)
 
+        g = QGroupBox("Запуск")
+        gl = QVBoxLayout(g)
+        self.chk_autostart = QCheckBox("Запускать вместе с Windows (свёрнуто в трей)")
+        gl.addWidget(self.chk_autostart)
+        if appconfig.autostart_supported():
+            self.chk_autostart.setChecked(appconfig.autostart_enabled())
+            self.chk_autostart.toggled.connect(self._toggle_autostart)
+        else:
+            self.chk_autostart.setEnabled(False)
+            gl.addWidget(hint("Доступно в установленной программе (HHAutoApply.exe)."))
+        lay.addWidget(g)
+
         row = QHBoxLayout()
         b_dir = QPushButton("Открыть папку с данными")
         b_logout = QPushButton("Выйти из hh (сбросить вход)")
@@ -709,6 +724,13 @@ class MainWindow(QMainWindow):
         b_dir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(appconfig.app_dir()))))
         b_logout.clicked.connect(self.logout)
         return w
+
+    def _toggle_autostart(self, on: bool):
+        try:
+            appconfig.set_autostart(on)
+            self.statusBar().showMessage("Автозапуск включён" if on else "Автозапуск выключен", 3000)
+        except OSError as e:
+            QMessageBox.warning(self, "Автозапуск", f"Не удалось изменить автозапуск: {e}")
 
     # ---------- трей ----------
     def _build_tray(self):
@@ -1089,6 +1111,8 @@ def main():
         try:
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HHAutoApply.App")
+            # именованный мьютекс: установщик не даст обновлять программу, пока она открыта
+            main._mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
         except Exception:  # noqa: BLE001
             pass
     app = QApplication(sys.argv)
@@ -1096,18 +1120,38 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(make_icon())
 
-    lock = QLockFile(str(appconfig.app_dir() / "app.lock"))
-    if not lock.tryLock(100):
-        QMessageBox.information(None, appconfig.APP_TITLE,
-                                "Программа уже запущена — найди её значок в трее (возле часов).")
+    # уже запущена? — просим ту копию показать окно и выходим
+    sock = QLocalSocket()
+    sock.connectToServer(IPC_NAME)
+    if sock.waitForConnected(500):
+        sock.write(b"show")
+        sock.flush()
+        sock.waitForBytesWritten(500)
+        sock.disconnectFromServer()
         return 0
+    QLocalServer.removeServer(IPC_NAME)
+    server = QLocalServer()
+    server.listen(IPC_NAME)
 
     w = MainWindow()
-    w.show()
-    if not w.cfg["telegram"].get("bot_token") and "--no-wizard" not in sys.argv:
+
+    def on_connect():
+        c = server.nextPendingConnection()
+        if c:
+            c.readyRead.connect(lambda: (c.readAll(), w.show_window()))
+            c.disconnected.connect(c.deleteLater)
+            w.show_window()
+    server.newConnection.connect(on_connect)
+
+    need_wizard = not w.cfg["telegram"].get("bot_token") and "--no-wizard" not in sys.argv
+    if "--tray" in sys.argv and not need_wizard:
+        w.log("Запущено вместе с Windows — окно свёрнуто в трей")
+    else:
+        w.show()
+    if need_wizard:
         QTimer.singleShot(300, w.open_wizard)
     rc = app.exec()
-    lock.unlock()
+    server.close()
     return rc
 
 
