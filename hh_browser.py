@@ -59,6 +59,9 @@ SELECTORS = {
     "r_about": '[data-qa="resume-block-skills-content"]',
     "r_experience": '[data-qa="resume-block-experience"]',
     "r_position": '[data-qa="resume-block-experience-position"]',
+    # признаки входа (шапка сайта у вошедшего соискателя)
+    "logged_in": ('a[href*="/applicant/negotiations"], [data-qa="mainmenu_applicantProfile"], '
+                  '[data-qa="mainmenu_myResumes"], [data-qa="mainmenu_vacancyResponses"]'),
     # служебное
     "captcha": '[data-qa="account-captcha-input"], img[src*="captcha"]',
 }
@@ -94,6 +97,7 @@ class HH:
         self.login_mode = False
         self.base = cfg.get("base_url", "https://hh.ru").rstrip("/")
         self.notify = notify
+        self.say = lambda text: None      # строка в журнал приложения (движок подменяет)
         self.S = {**SELECTORS, **(cfg.get("selectors") or {})}
         b = cfg.get("browser") or {}
         self.headless = bool(b.get("headless", False))
@@ -115,6 +119,8 @@ class HH:
                       args=["--disable-blink-features=AutomationControlled"])
             if ch != "chromium":
                 kw["channel"] = ch
+                # без этого Playwright добавляет --no-sandbox, и Edge показывает жёлтую плашку
+                kw["chromium_sandbox"] = True
             try:
                 self.ctx = self._pw.chromium.launch_persistent_context(self.profile, **kw)
                 log.info("Браузер: %s", ch)
@@ -162,23 +168,72 @@ class HH:
             self.check_captcha()
 
     # ---------- логин / капча ----------
-    def login_wait(self, timeout_min: int = 15) -> bool:
-        """Открывает страницу входа и ждёт, пока пользователь войдёт (или закроет окно / нажмёт Стоп)."""
+    def _page_logged_in(self, page) -> bool:
+        """На странице видна шапка вошедшего соискателя."""
+        try:
+            if page.is_closed() or "/account/" in page.url or not page.url.startswith("http"):
+                return False
+            return page.locator(self.S["logged_in"]).count() > 0
+        except Exception:  # noqa: BLE001
+            return False
+
+    def login_wait(self, timeout_min: int = 15, confirm: threading.Event | None = None) -> bool:
+        """Открывает страницу входа и ждёт, пока пользователь войдёт (или закроет окно / нажмёт Стоп).
+
+        Вход замечается по любой вкладке: по ссылкам «Отклики» / «Резюме» в шапке сайта
+        или по кнопке «Я вошёл» в приложении (confirm).
+        """
         self.login_mode = True
         try:
             self.goto(f"{self.base}/account/login")
             deadline = time.time() + timeout_min * 60
+            last_note = time.time()
             while time.time() < deadline:
-                if self.page is None or self.page.is_closed():
+                pages = [p for p in (self.ctx.pages if self.ctx else []) if not p.is_closed()]
+                if not pages:
+                    self.say("Окно браузера закрыто — вход не завершён")
                     return False
-                url = self.page.url
-                if "/account/" not in url and "captcha" not in url and "oauth" not in url:
-                    return self.is_logged_in()
-                if self.stop.wait(2):
+                hit = next((p for p in pages if self._page_logged_in(p)), None)
+                asked = bool(confirm and confirm.is_set())
+                if hit or asked:
+                    self.page = hit or pages[-1]
+                    self.say("Вижу вход в hh, проверяю…" if hit else "Проверяю вход…")
+                    if self.is_logged_in():
+                        return True
+                    if confirm:
+                        confirm.clear()
+                    self.say("Похоже, вход ещё не выполнен — войди в окне браузера")
+                    self.goto(f"{self.base}/account/login")
+                if time.time() - last_note > 15:
+                    last_note = time.time()
+                    urls = ", ".join(p.url.split("?")[0] for p in pages)[:200]
+                    log.info("Жду входа, открыто: %s", urls)
+                    self.say(f"Жду входа… (в браузере: {urls}). Если уже вошёл — нажми «✅ Я вошёл»")
+                if self._idle(2):
                     return False
             return False
         finally:
             self.login_mode = False
+
+    def _idle(self, seconds: float) -> bool:
+        """Ждёт, давая Playwright принимать события браузера (адрес, новые вкладки).
+
+        Обычный sleep здесь не подходит: пока поток спит, page.url не обновляется.
+        Возвращает True, если нажали «Стоп».
+        """
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.stop.is_set():
+                return True
+            pages = [p for p in (self.ctx.pages if self.ctx else []) if not p.is_closed()]
+            try:
+                if pages:
+                    pages[-1].wait_for_timeout(300)
+                else:
+                    time.sleep(0.3)
+            except Exception:  # noqa: BLE001
+                time.sleep(0.3)
+        return self.stop.is_set()
 
     def login_interactive(self):
         """Вход из консоли (main.py login)."""
@@ -187,8 +242,14 @@ class HH:
         print("Вход выполнен и сохранён в профиле" if ok else "Вход не выполнен")
 
     def is_logged_in(self) -> bool:
-        self.goto(f"{self.base}/applicant/resumes")
-        return "/account/login" not in self.page.url
+        try:
+            self.goto(f"{self.base}/applicant/resumes")
+        except PWTimeout:
+            log.warning("страница резюме грузится слишком долго, проверяю как есть")
+        url = self.page.url
+        if "/account/login" in url:
+            return False
+        return "/applicant/resumes" in url or self._page_logged_in(self.page)
 
     def _captcha_visible(self) -> bool:
         if "captcha" in self.page.url:
@@ -205,7 +266,7 @@ class HH:
                     f"жду до {self.captcha_wait} мин.")
         deadline = time.time() + self.captcha_wait * 60
         while time.time() < deadline:
-            if self.stop.wait(5):
+            if self._idle(5):
                 raise CaptchaError("остановлено во время ожидания капчи")
             if not self._captcha_visible():
                 self.notify("✅ Капча пройдена, продолжаю")

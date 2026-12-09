@@ -77,6 +77,7 @@ class Engine:
         self.on_log = on_log or (lambda s: log.info(s))
         self.on_event = on_event or (lambda: None)   # «что-то поменялось в истории»
         self.hh = None
+        self.login_confirm = threading.Event()   # кнопка «Я вошёл»
 
     # ---------- вывод ----------
     def say(self, text: str):
@@ -91,6 +92,7 @@ class Engine:
     def _open(self, headless: bool | None = None):
         from hh_browser import HH
         self.hh = HH(self.cfg, self.notify, self.stop)
+        self.hh.say = self.say
         self.hh.start(headless)
 
     def _close(self):
@@ -99,10 +101,12 @@ class Engine:
             self.hh = None
 
     def login(self) -> bool:
-        self.say("Открываю браузер — войди в hh. Окно закроется само после входа.")
+        self.say("Открываю браузер — войди в hh. После входа окно закроется само "
+                 "(сначала я прочитаю твоё резюме).")
+        ok = False
         try:
             self._open(headless=False)
-            ok = self.hh.login_wait()
+            ok = self.hh.login_wait(confirm=self.login_confirm)
             if ok:
                 self._collect_resumes()
         finally:
