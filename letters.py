@@ -102,6 +102,34 @@ def check_claude_key(key: str, model: str) -> tuple[bool, str]:
         return False, text
 
 
+def ai_ready(cfg: dict) -> tuple[bool, str]:
+    """Можно ли сейчас спросить нейросеть (по настройкам письма)."""
+    mode = norm_mode(cfg.get("mode"))
+    if mode == "claude":
+        return (True, "Claude") if _claude_key(cfg) else (False, "не указан ключ Claude API")
+    if mode == "local":
+        import local_llm
+        if not local_llm.runtime_available():
+            return False, "в сборке нет движка встроенной нейросети"
+        if not local_llm.is_downloaded():
+            return False, "встроенная модель не скачана"
+        return True, "встроенная нейросеть"
+    return False, "нейросеть выключена"
+
+
+def ask(system: str, user: str, cfg: dict, max_tokens: int = 600) -> str:
+    """Один запрос к выбранной нейросети (Claude или встроенной)."""
+    ok, why = ai_ready(cfg)
+    if not ok:
+        raise RuntimeError(why)
+    if norm_mode(cfg.get("mode")) == "claude":
+        return claude_request(_claude_key(cfg), cfg.get("model", "claude-haiku-5-5"), system,
+                              user, max_tokens)
+    import local_llm
+    return local_llm.chat([{"role": "system", "content": system},
+                           {"role": "user", "content": user}], max_tokens=max_tokens)
+
+
 def _claude(v: Vacancy, cfg: dict) -> str:
     key = _claude_key(cfg)
     if not key:

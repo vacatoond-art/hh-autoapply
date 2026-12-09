@@ -18,7 +18,7 @@ F = {
 
 def make(**kw):
     base = dict(id="1", url="u", title="Python разработчик", company="ТОО Ромашка",
-                salary_text="от 800 000 до 1 000 000 ₸ на руки",
+                salary_text="от 800 000 до 1 000 000 ₸ на руки",
                 info_text="График: 5/2\nРабочие часы: 8\nФормат работы: гибрид",
                 description="Работа с 9:00 до 18:00. Python, Django.")
     base.update(kw)
@@ -28,7 +28,7 @@ def make(**kw):
 def test_salary():
     s = parse_salary("от 300 000 до 400 000 ₽ за месяц, до вычета налогов")
     assert (s.frm, s.to, s.currency, s.gross) == (300000, 400000, "RUR", True)
-    s = parse_salary("до 500 000 ₸ на руки")
+    s = parse_salary("до 500 000 ₸ на руки")
     assert (s.frm, s.to, s.currency, s.gross) == (None, 500000, "KZT", False)
     assert parse_salary("Уровень дохода не указан") is None
     assert parse_salary("от 500 ₽ за час").period == "hour"
@@ -71,3 +71,43 @@ def test_letters_fallback_and_clean():
     assert text.startswith("Здравствуйте! Python разработчик") and src.startswith("шаблон")
     assert letters.norm_mode("llm") == "claude"
     assert letters.clean("```\n«Здравствуйте!»\n```") == "Здравствуйте!"
+
+
+def test_resume_profile():
+    import json
+    import profile_from_resume as pfr
+
+    # 1) данные из JSON состояния страницы
+    state = json.dumps({"resume": {"firstName": {"value": "Айдар"}, "lastName": {"value": "Сериков"},
+                        "title": {"value": "Python-разработчик"},
+                        "keySkills": {"value": [{"string": "Python"}, {"string": "Django"}, {"string": "python"}]},
+                        "skills": {"value": "<p>Делаю API.</p><p>Люблю тесты.</p>"},
+                        "salary": {"value": {"amount": 600000, "currency": "KZT"}},
+                        "totalExperience": {"value": {"months": 38}}}})
+    sg = pfr.suggestions({"id": "abc", "state": state}, {"id": "abc" * 8, "title": "Python-разработчик"},
+                         "https://hh.kz")
+    p = sg["profile"]
+    assert sg["my_name"] == "Айдар Сериков"
+    assert p["skills"] == ["Python", "Django"]
+    assert "Делаю API." in p["about"] and "Люблю тесты." in p["about"]
+    assert sg["salary_min"] == {"KZT": 600000}
+    assert p["exp_months"] == 38 and pfr.human_exp(38) == "3 года 2 месяца"
+    assert sg["search_url"].startswith("https://hh.kz/search/vacancy?resume=")
+    tpl = sg["template"]
+    assert "{title}" in tpl and "{name}" in tpl and "3 года 2 месяца" in tpl
+    assert tpl.format(title="T", company="C", skills="S", name="N")
+
+    # 2) только data-qa
+    raw = {"id": "x", "name": "Иванова Анна Сергеевна", "title": "Бухгалтер",
+           "salary": "150 000 ₽ на руки", "skills": ["1С", "Excel"],
+           "experience": "Опыт работы 5 лет 1 месяц", "about": "Внимательна к деталям"}
+    p = pfr.parse_resume(raw)
+    assert p["first_name"] == "Анна" and p["full_name"] == "Анна Иванова"
+    assert p["salary"] == (150000, "RUR") and p["exp_months"] == 61
+    # 3) только видимый текст
+    text = "Менеджер\nОпыт работы 1 год\nООО Ромашка\nКлючевые навыки\nПродажи\nCRM\nОбо мне\nОбщительный\nОбразование\nВуз"
+    p = pfr.parse_resume({"full_text": text})
+    assert p["skills"] == ["Продажи", "CRM"] and p["about"] == "Общительный" and p["exp_months"] == 12
+
+    # шаблон от нейросети чистится
+    assert pfr.safe_template("Привет {title} {oops} {") == "Привет {title} oops"

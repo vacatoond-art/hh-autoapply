@@ -1,6 +1,7 @@
 """Движок: поиск → проверка → отклик → Telegram. Используется и приложением, и консолью."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -102,11 +103,55 @@ class Engine:
         try:
             self._open(headless=False)
             ok = self.hh.login_wait()
+            if ok:
+                self._collect_resumes()
         finally:
             self._close()
         self.store.set_state("logged_in", "1" if ok else "0")
         self.say("✅ Вход в hh выполнен" if ok else "Вход не завершён")
         return ok
+
+    def read_resumes(self) -> str:
+        """Отдельно перечитать резюме. Возвращает: resumes_ok | need_login | error"""
+        try:
+            self._open()
+            if not self.hh.is_logged_in():
+                self.store.set_state("logged_in", "0")
+                self.say("🔑 Не выполнен вход в hh")
+                return "need_login"
+            return "resumes_ok" if self._collect_resumes() else "error"
+        except Exception as e:  # noqa: BLE001
+            log.exception("read_resumes")
+            self.say(f"⚠️ Не удалось прочитать резюме: {e}")
+            return "error"
+        finally:
+            self._close()
+
+    def _collect_resumes(self) -> bool:
+        """Читает все резюме и сохраняет готовые предложения для настроек."""
+        from profile_from_resume import suggestions
+        try:
+            self.say("📄 Читаю твои резюме на hh…")
+            resumes = self.hh.list_resumes()
+            out = []
+            for r in resumes[:5]:
+                if self.stop.is_set():
+                    break
+                raw = self.hh.read_resume(r["id"])
+                sug = suggestions(raw, r, self.hh.base)
+                out.append(sug)
+                p = sug["profile"]
+                self.say(f"  • {sug['resume_title'] or r['id']}: навыков {len(p['skills'])}"
+                         + (f", опыт {p['exp_months']} мес." if p["exp_months"] else ""))
+                self.hh.pause(1, 2)
+            if not resumes:
+                self.say("Резюме на hh не найдено — создай резюме на сайте, тогда настройки заполнятся сами")
+            self.store.set_state("resume_suggestions", json.dumps(out, ensure_ascii=False))
+            return bool(out)
+        except Exception as e:  # noqa: BLE001
+            log.exception("resumes")
+            self.say(f"⚠️ Не удалось прочитать резюме: {e}")
+            return False
 
     def run(self, dry: bool = False, repeat: bool = True) -> str:
         """Возвращает: done | stopped | need_login | error"""
