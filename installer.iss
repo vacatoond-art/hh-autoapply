@@ -60,8 +60,15 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 
 [Run]
 Filename: "{app}\{#MyAppExe}"; Description: "Запустить {#MyAppName}"; Flags: nowait postinstall skipifsilent
+; после автообновления из программы (тихая установка) запускаем её снова
+Filename: "{app}\{#MyAppExe}"; Flags: nowait; Check: IsAutoUpdate
 
 [Code]
+function IsAutoUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:autoupdate|0}') = '1';
+end;
+
 function BrowserFound(): Boolean;
 begin
   Result :=
