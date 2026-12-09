@@ -60,3 +60,14 @@ def test_rejects():
     bl = Blacklist(companies={"ромашка"})
     ok, _, bad = evaluate(make(), F, bl)
     assert not ok and "ЧС" in bad[0]
+
+
+def test_letters_fallback_and_clean():
+    import letters
+    v = make()
+    cfg = {"mode": "claude", "template": "Здравствуйте! {title} в {company}. {name}", "my_name": "Иван",
+           "anthropic_api_key": ""}
+    text, src = letters.make_letter(v, cfg)
+    assert text.startswith("Здравствуйте! Python разработчик") and src.startswith("шаблон")
+    assert letters.norm_mode("llm") == "claude"
+    assert letters.clean("```\n«Здравствуйте!»\n```") == "Здравствуйте!"

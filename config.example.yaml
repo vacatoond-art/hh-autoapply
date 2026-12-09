@@ -60,7 +60,7 @@ blacklist:
 # ── Сопроводительные письма ─────────────────────────────────────────────
 letter:
   send: required                # always — всегда; required — только если hh требует; never
-  mode: template                # template | llm (llm = Claude API, при ошибке — шаблон)
+  mode: template                # template | local (встроенная модель) | claude (Claude API); при ошибке — шаблон
   my_name: "Иван"
   my_skills: ["Python", "Django", "FastAPI", "PostgreSQL", "Docker", "Redis", "Git"]
   template: |
@@ -68,11 +68,11 @@ letter:
     Меня заинтересовала вакансия «{title}» в {company}. У меня есть практический опыт с {skills}.
     Буду рад обсудить, чем могу быть полезен команде.
     {name}
-  # для mode: llm
+  # для mode: local и claude
   about: |
     3 года бэкенд-разработки на Python: API на Django/FastAPI, PostgreSQL, Docker, CI/CD.
   model: claude-haiku-5-5
-  anthropic_api_key: ""         # или переменная окружения ANTHROPIC_API_KEY
+  anthropic_api_key: ""         # для claude; или переменная окружения ANTHROPIC_API_KEY
 
 # ── Telegram ───────────────────────────────────────────────────────────
 telegram:
