@@ -162,3 +162,8 @@ python main.py run --once         # один проход (удобно став
 | `local_llm.py` | встроенная модель: скачивание и генерация (llama.cpp) |
 | `telegram_bot.py` | уведомления, кнопки и команды |
 | `storage.py` | база SQLite |
+
+## Авторы
+
+- **[vacatoond-art](https://github.com/vacatoond-art)** — автор проекта.
+- **Claude** (Anthropic) — соавтор: писал код вместе с автором.
