@@ -12,6 +12,7 @@ import shutil
 import sys
 import threading
 from datetime import datetime
+from pathlib import Path
 
 # в собранном exe без консоли stdout/stderr = None — любой print упал бы
 if sys.stdout is None:
@@ -35,6 +36,7 @@ import appconfig
 import letters
 import local_llm
 import profile_from_resume as pfr
+import updater
 from engine import Engine
 from storage import Store
 from telegram_bot import TG, get_me
@@ -270,6 +272,31 @@ class DownloadWorker(QThread):
         except Exception as e:  # noqa: BLE001
             log.exception("download")
             self.done.emit(f"Ошибка: {e}")
+
+
+class UpdateWorker(QThread):
+    """Проверка обновления и, если есть новая версия, скачивание установщика."""
+    progress = Signal(object, object)
+    done = Signal(object)
+
+    def run(self):
+        try:
+            info = updater.check()
+            cur = appconfig.app_version()
+            if not info:
+                self.done.emit({"state": "error", "msg": "в последнем релизе нет установщика"})
+                return
+            if not updater.is_newer(info["version"], cur):
+                self.done.emit({"state": "latest", "info": info})
+                return
+            if not updater.can_self_install():
+                self.done.emit({"state": "portable", "info": info})
+                return
+            path = updater.download(info, lambda d, t: self.progress.emit(d, t))
+            self.done.emit({"state": "ready", "info": info, "path": str(path)})
+        except Exception as e:  # noqa: BLE001
+            log.warning("update check: %s", e)
+            self.done.emit({"state": "error", "msg": str(e)[:200]})
 
 
 class AIDialog(QDialog):
@@ -642,6 +669,12 @@ class MainWindow(QMainWindow):
         self.stop_event = threading.Event()
         self.quitting = False
         self.tray_hint_shown = False
+        self.job = ""
+        self.upd_worker: UpdateWorker | None = None
+        self.upd_ready: dict | None = None
+        self.upd_manual = False
+        self.upd_postponed: set[str] = set()
+        self.install_after_run = False
 
         self.setWindowTitle(f"{appconfig.APP_TITLE} {appconfig.app_version()}")
         self.setWindowIcon(make_icon())
@@ -656,6 +689,20 @@ class MainWindow(QMainWindow):
         t = QTimer(self)
         t.timeout.connect(self.refresh_live)
         t.start(30000)
+
+        # обновления: первая проверка вскоре после запуска, дальше раз в 6 часов
+        cur = appconfig.app_version()
+        prev = self.store.get_state("app_version")
+        if prev and prev != cur:
+            self.log(f"✅ Программа обновлена до версии {cur}")
+            QTimer.singleShot(1500, lambda: self.tray.showMessage(
+                appconfig.APP_TITLE, f"Программа обновлена до версии {cur}",
+                QSystemTrayIcon.MessageIcon.Information, 5000))
+        self.store.set_state("app_version", cur)
+        QTimer.singleShot(8000, lambda: self.check_updates(manual=False))
+        ut = QTimer(self)
+        ut.timeout.connect(lambda: self.check_updates(manual=False))
+        ut.start(6 * 3600 * 1000)
 
     # ---------- построение UI ----------
     def _build(self):
@@ -1109,6 +1156,26 @@ class MainWindow(QMainWindow):
             gl.addWidget(hint("Доступно в установленной программе (HHAutoApply.exe)."))
         lay.addWidget(g)
 
+        g = QGroupBox("Обновления")
+        gl = QVBoxLayout(g)
+        urow = QHBoxLayout()
+        urow.addWidget(QLabel(f"Установлена версия <b>{appconfig.app_version()}</b>"))
+        self.b_upd = QPushButton("🔄 Проверить обновления")
+        self.b_upd.clicked.connect(lambda: self.check_updates(manual=True))
+        urow.addWidget(self.b_upd)
+        urow.addStretch()
+        gl.addLayout(urow)
+        self.lbl_upd = QLabel()
+        self.lbl_upd.setWordWrap(True)
+        gl.addWidget(self.lbl_upd)
+        self.chk_upd_auto = QCheckBox("Проверять обновления автоматически (при запуске и раз в 6 часов)")
+        self.chk_upd_silent = QCheckBox("Устанавливать обновления без вопросов, когда программа не занята")
+        gl.addWidget(self.chk_upd_auto)
+        gl.addWidget(self.chk_upd_silent)
+        gl.addWidget(hint("Новая версия скачивается с GitHub и ставится поверх старой: настройки, "
+                          "история и вход в hh сохраняются. Программа перезапустится сама."))
+        lay.addWidget(g)
+
         row = QHBoxLayout()
         b_dir = QPushButton("Открыть папку с данными")
         b_logout = QPushButton("Выйти из hh (сбросить вход)")
@@ -1259,6 +1326,9 @@ class MainWindow(QMainWindow):
         set_combo(self.cb_channel, br.get("channel", "msedge"))
         self.chk_show_browser.setChecked(not br.get("headless", False))
         self.sp_captcha.setValue(int(br.get("captcha_wait_minutes", 15)))
+        up = c.get("updates") or {}
+        self.chk_upd_auto.setChecked(bool(up.get("auto_check", True)))
+        self.chk_upd_silent.setChecked(bool(up.get("auto_install", False)))
 
     def collect_form(self) -> dict:
         c = self.cfg
@@ -1299,6 +1369,8 @@ class MainWindow(QMainWindow):
         c["browser"].update({"channel": self.cb_channel.currentData(),
                              "headless": not self.chk_show_browser.isChecked(),
                              "captcha_wait_minutes": self.sp_captcha.value()})
+        c["updates"] = {"auto_check": self.chk_upd_auto.isChecked(),
+                        "auto_install": self.chk_upd_silent.isChecked()}
         return c
 
     def save_form(self, notify: bool = False):
@@ -1347,6 +1419,96 @@ class MainWindow(QMainWindow):
             self.cfg["letter"].update(dlg.result_cfg())
             self.save_form()
         self.update_ai_label()
+
+    # ---------- обновления ----------
+    def check_updates(self, manual: bool):
+        if self.quitting or (self.upd_worker and self.upd_worker.isRunning()):
+            return
+        if not manual and not (self.cfg.get("updates") or {}).get("auto_check", True):
+            return
+        if self.upd_ready and updater.setup_path(self.upd_ready["info"]["version"]).exists():
+            self.upd_manual = manual
+            self._update_ready(self.upd_ready)
+            return
+        self.upd_manual = manual
+        self.lbl_upd.setText("Проверяю обновления…")
+        self.b_upd.setEnabled(False)
+        self.upd_worker = UpdateWorker()
+        self.upd_worker.progress.connect(lambda d, t: self.lbl_upd.setText(
+            f"Скачиваю обновление… {d / 1e6:.0f} из {t / 1e6:.0f} МБ" if t else "Скачиваю обновление…"))
+        self.upd_worker.done.connect(self._on_update)
+        self.upd_worker.start()
+
+    def _on_update(self, res: dict):
+        self.b_upd.setEnabled(True)
+        state, manual = res["state"], self.upd_manual
+        info = res.get("info") or {}
+        if state == "latest":
+            self.lbl_upd.setText(f"✅ У тебя последняя версия ({appconfig.app_version()})")
+            if manual:
+                QMessageBox.information(self, "Обновления", "У тебя уже последняя версия.")
+        elif state == "error":
+            self.lbl_upd.setText(f"⚠️ Не удалось проверить обновления: {res['msg']}")
+            if manual:
+                QMessageBox.warning(self, "Обновления", f"Не удалось проверить обновления:\n{res['msg']}")
+        elif state == "portable":
+            self.lbl_upd.setText(f"Доступна версия {info['version']}. Эта копия без установщика — "
+                                 f"скачай новую версию со страницы релизов.")
+            if manual or info["version"] not in self.upd_postponed:
+                self.upd_postponed.add(info["version"])
+                if QMessageBox.question(self, "Обновление", f"Вышла версия {info['version']}. "
+                                        "Открыть страницу загрузки?") == QMessageBox.StandardButton.Yes:
+                    QDesktopServices.openUrl(QUrl(info["page"]))
+        elif state == "ready":
+            self.upd_ready = res
+            self._update_ready(res)
+
+    def _update_ready(self, res: dict):
+        ver = res["info"]["version"]
+        self.lbl_upd.setText(f"⬇️ Версия {ver} скачана и готова к установке")
+        auto = (self.cfg.get("updates") or {}).get("auto_install", False)
+        if auto and not self.upd_manual:
+            if self.busy():
+                self.install_after_run = True
+                self.log(f"Скачано обновление {ver} — установлю, когда закончится текущая работа")
+            else:
+                self.install_update()
+            return
+        if not self.upd_manual and ver in self.upd_postponed:
+            return
+        self.upd_postponed.add(ver)
+        self.tray.showMessage(appconfig.APP_TITLE, f"Доступна новая версия {ver}",
+                              QSystemTrayIcon.MessageIcon.Information, 5000)
+        self.show_window()
+        text = (f"Вышла новая версия <b>{ver}</b> (у тебя {appconfig.app_version()}). "
+                f"Обновление уже скачано.<br><br>Установить сейчас? Программа закроется и через "
+                f"несколько секунд откроется снова. Настройки и вход в hh сохранятся."
+                f"<br><a href='{res['info']['page']}'>Что нового</a>")
+        if self.busy():
+            text += "<br><br>Текущая работа (поиск и отклик) будет остановлена."
+        box = QMessageBox(QMessageBox.Icon.Question, "Обновление", text, parent=self)
+        box.setTextFormat(Qt.TextFormat.RichText)
+        yes = box.addButton("Обновить сейчас", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Позже", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is yes:
+            self.install_update()
+        else:
+            self.log("Обновление отложено. Установить: вкладка «Ещё» → «Проверить обновления»")
+
+    def install_update(self):
+        if not self.upd_ready:
+            return
+        path = self.upd_ready["path"]
+        self.log(f"Устанавливаю версию {self.upd_ready['info']['version']}… программа перезапустится")
+        self.tray.showMessage(appconfig.APP_TITLE, "Устанавливаю обновление, программа перезапустится",
+                              QSystemTrayIcon.MessageIcon.Information, 4000)
+        try:
+            updater.launch_installer(Path(path))
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Обновление", f"Не удалось запустить установку: {e}")
+            return
+        self.quit_app()
 
     # ---------- Telegram ----------
     def restart_tg(self):
@@ -1499,6 +1661,10 @@ class MainWindow(QMainWindow):
         self.engine = None
         self.set_busy(None)
         self.refresh_live()
+        if self.install_after_run and self.upd_ready and not self.quitting:
+            self.install_after_run = False
+            self.install_update()
+            return
         if (job == "login" and res == "True") or res == "resumes_ok":
             if not self.quitting:
                 self.show_resume_dialog()
