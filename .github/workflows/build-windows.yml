@@ -19,10 +19,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
       - name: Install
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller pytest pillow
+      - name: Install local LLM engine (llama.cpp)
+        env:
+          # переносимая сборка: работает на любом процессоре с AVX2 (с ~2013 года)
+          CMAKE_ARGS: -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON
+        run: pip install -r requirements-llm.txt
+      - name: Smoke test llama.cpp
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf" -OutFile tiny.gguf
+          python -c "from llama_cpp import Llama; m = Llama(model_path='tiny.gguf', verbose=False); print(m.create_completion('Once upon', max_tokens=8)['choices'][0]['text'])"
+          Remove-Item tiny.gguf
       - name: Tests
         run: python -m pytest -q tests
       - name: Version
@@ -38,7 +52,7 @@ jobs:
           pyinstaller --noconfirm --clean --windowed
           --name HHAutoApply --icon icon.ico
           --add-data "icon.ico;." --add-data "version.txt;."
-          --collect-all playwright app.py
+          --collect-all playwright --collect-all llama_cpp app.py
       - name: Installer
         shell: pwsh
         run: |
@@ -77,6 +91,13 @@ jobs:
 
             Крестик сворачивает программу в трей, к значку у часов. Клик по значку открывает окно снова.
             Чтобы **закрыть программу полностью**, нажми правой кнопкой по значку в трее и выбери **«Выход»**.
+
+            ## Нейросеть для писем
+            Вкладка **«Письмо» → «🤖 Нейросеть…»**:
+            - **Встроенная** — бесплатно: нажми «Скачать модель» (≈2,5 ГБ, один раз). Нужно ~4 ГБ свободной памяти, письмо пишется 20–60 секунд.
+            - **Claude API** — вставь свой ключ из [console.anthropic.com → API keys](https://console.anthropic.com/settings/keys) и нажми «Проверить ключ» (платно, доли цента за письмо; из России API не работает).
+
+            Кнопка «Написать пробное письмо» покажет результат. Если нейросеть недоступна, письмо пишется по шаблону.
 
             ## Обновление
             Скачай `HHAutoApply-Setup.exe` из нового релиза и установи его поверх старой версии. Настройки, история и вход в hh сохранятся.
