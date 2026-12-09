@@ -54,6 +54,7 @@ DEFAULTS: dict = {
     "browser": {"headless": False, "channel": "msedge", "delay_seconds": [4, 9],
                 "captcha_wait_minutes": 15},
     "selectors": {},
+    "updates": {"auto_check": True, "auto_install": False},
 }
 
 
