@@ -68,6 +68,8 @@ SELECTORS = {
 
 LIMIT_PATTERNS = re.compile(r"лимит откликов|не более \d+ откликов|исчерпали лимит", re.I)
 DONE_PATTERNS = re.compile(r"Вы откликнулись|Отклик отправлен|Резюме доставлено", re.I)
+LETTER_ERROR = re.compile(r"(напиши|добавь|заполни|укажи)\w*[^.]{0,30}письм|письм\w*[^.]{0,30}(не заполн|пуст|нужн)|"
+                          r"обязательное поле", re.I)
 LETTER_REQUIRED = re.compile(r"письм\w*[^.]{0,40}обязател|обязател\w*[^.]{0,40}письм", re.I)
 
 
@@ -402,6 +404,54 @@ class HH:
             return ""
         return p
 
+    # поле письма и кнопка отправки: сначала точные data-qa, потом всё, что похоже
+    LETTER_FIELDS = ('[data-qa*="letter"] textarea', 'textarea[data-qa*="letter"]',
+                     'textarea[name*="letter" i]', 'textarea')
+    SUBMIT_BUTTONS = ('[data-qa="vacancy-response-letter-submit"]', 'button[type="submit"]')
+
+    def _first_visible(self, scope, selectors):
+        for sel in selectors:
+            loc = scope.locator(sel)
+            for i in range(min(loc.count(), 10)):
+                el = loc.nth(i)
+                try:
+                    if el.is_visible():
+                        return el
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
+
+    def _letter_field(self, scope):
+        return self._first_visible(scope, (self.S["letter_input"],) + self.LETTER_FIELDS)
+
+    def _submit_button(self, scope):
+        btn = self._first_visible(scope, (self.S["popup_submit"],) + self.SUBMIT_BUTTONS)
+        if btn:
+            return btn
+        loc = scope.get_by_role("button", name=re.compile(r"^(Откликнуться|Отправить)", re.I))
+        for i in range(min(loc.count(), 10)):
+            if loc.nth(i).is_visible():
+                return loc.nth(i)
+        return None
+
+    def _type_letter(self, field, text: str):
+        field.click()
+        field.fill(text)
+        try:
+            if field.input_value().strip() != text.strip():
+                field.fill("")
+                field.press_sequentially(text, delay=5)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _field_required(field) -> bool:
+        try:
+            return bool(field.get_attribute("required") is not None
+                        or field.get_attribute("aria-required") == "true")
+        except Exception:  # noqa: BLE001
+            return False
+
     def apply(self, v: Vacancy, letter_cfg: dict, resume_title: str = "") -> ApplyResult:
         policy = letter_cfg.get("send", "required")  # always | required | never
         if f"/vacancy/{v.id}" not in self.page.url:
@@ -422,48 +472,76 @@ class HH:
         body = self._page_text()
         if LIMIT_PATTERNS.search(body):
             return ApplyResult("limit", "hh сообщает о дневном лимите откликов")
-        if "vacancy_response" in self.page.url or self._visible("questions"):
+        if self._visible("questions"):
             return ApplyResult("manual", "работодатель просит ответить на вопросы / пройти тест")
 
+        # где форма отклика: всплывающее окно или отдельная страница отклика
+        form = self._visible("popup")
+        if not form:
+            form = self._first_visible(self.page, ('[role="dialog"]',))
+        on_page = form is None and "vacancy_response" in self.page.url
+        if on_page:
+            form = self.page.locator("main").first if self.page.locator("main").count() else self.page
+
         letter, src = "", ""
-        popup = self._visible("popup")
-        if popup:
+        if form is not None:
             if resume_title:
-                opt = popup.locator(self.S["resume_option"], has_text=resume_title)
+                opt = form.locator(self.S["resume_option"], has_text=resume_title)
                 if opt.count():
                     opt.first.click()
                     self._sleep(1, 2)
-            required = bool(LETTER_REQUIRED.search(popup.inner_text()))
+            field = self._letter_field(form)
+            if not field and policy != "never":
+                tog = self._visible("letter_toggle") or self._first_visible(
+                    form, ('button:has-text("Сопроводительное")', 'button:has-text("письмо")'))
+                if tog and (policy == "always" or LETTER_REQUIRED.search(form.inner_text())):
+                    tog.click()
+                    self._sleep(1, 2)
+                    field = self._letter_field(form)
+            required = bool(LETTER_REQUIRED.search(form.inner_text())) or (
+                field is not None and self._field_required(field))
             if required and policy == "never":
                 close = self._visible("popup_close")
                 if close:
                     close.click()
                 return ApplyResult("manual", "обязательно письмо, а письма отключены (letter.send: never)")
-            if policy == "always" or required:
+            if field is not None and (policy == "always" or required):
                 letter, src = make_letter(v, letter_cfg)
-                inp = self._visible("letter_input")
-                if not inp:
+                self._type_letter(field, letter)
+            elif required:
+                return ApplyResult("failed", "hh просит письмо, но поле для него не нашлось", letter, src)
+            submit = self._submit_button(form)
+            if not submit:
+                shot = self._screenshot(v.id)
+                return ApplyResult("failed", f"не нашёл кнопку отправки отклика (скрин: {shot})",
+                                   letter, src)
+            submit.click()
+            self._sleep(3, 5)
+
+            # hh отклонил отправку и просит письмо — пишем и отправляем ещё раз
+            after = self._page_text()
+            if not letter and policy != "never" and not DONE_PATTERNS.search(after) \
+                    and (LETTER_REQUIRED.search(after) or LETTER_ERROR.search(after)):
+                field = self._letter_field(form) or self._letter_field(self.page)
+                if field is None:
                     tog = self._visible("letter_toggle")
                     if tog:
                         tog.click()
                         self._sleep(1, 2)
-                    inp = self._visible("letter_input")
-                if inp:
-                    inp.fill(letter)
-                elif required:
-                    return ApplyResult("failed", "не нашёл поле для письма", letter, src)
-            submit = self._visible("popup_submit")
-            if not submit:
-                return ApplyResult("failed", "не нашёл кнопку отправки в окне отклика",
-                                   letter, src)
-            submit.click()
-            self._sleep(3, 5)
+                        field = self._letter_field(self.page)
+                if field is not None:
+                    letter, src = make_letter(v, letter_cfg)
+                    self._type_letter(field, letter)
+                    submit = self._submit_button(form) or self._submit_button(self.page)
+                    if submit:
+                        submit.click()
+                        self._sleep(3, 5)
         elif policy == "always":
             # быстрый отклик уже ушёл — hh предлагает дописать письмо
             inp = self._visible("after_letter_input")
             if inp:
                 letter, src = make_letter(v, letter_cfg)
-                inp.fill(letter)
+                self._type_letter(inp, letter)
                 sub = self._visible("after_letter_submit")
                 if sub:
                     sub.click()
@@ -476,4 +554,6 @@ class HH:
         if self._visible("responded") or DONE_PATTERNS.search(body):
             return ApplyResult("applied", "", letter, src)
         shot = self._screenshot(v.id)
-        return ApplyResult("failed", f"не увидел подтверждения отклика (скрин: {shot})", letter, src)
+        why = "hh не принял отклик без письма" if (not letter and LETTER_ERROR.search(body)) \
+            else "не увидел подтверждения отклика"
+        return ApplyResult("failed", f"{why} (скрин: {shot})", letter, src)
