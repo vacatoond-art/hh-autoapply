@@ -677,6 +677,10 @@ class MainWindow(QMainWindow):
         self.btn_login = QPushButton("🔑 Войти в hh")
         self.btn_run = QPushButton("🔍 Поиск и отклик")
         self.btn_stop = QPushButton("⏹ Стоп")
+        self.btn_login_done = QPushButton("✅ Я вошёл")
+        self.btn_login_done.setMinimumHeight(40)
+        self.btn_login_done.setVisible(False)
+        self.btn_login_done.setToolTip("Нажми, если уже вошёл в hh, а окно браузера не закрылось")
         for b in (self.btn_login, self.btn_run, self.btn_stop):
             b.setMinimumHeight(40)
         self.btn_run.setStyleSheet("QPushButton{font-weight:bold;}")
@@ -686,6 +690,7 @@ class MainWindow(QMainWindow):
         self.btn_save = QPushButton("💾 Сохранить")
         btns.addWidget(self.btn_login)
         btns.addWidget(self.btn_run, 2)
+        btns.addWidget(self.btn_login_done)
         btns.addWidget(self.btn_stop)
         btns.addSpacing(12)
         btns.addWidget(self.chk_dry)
@@ -711,6 +716,7 @@ class MainWindow(QMainWindow):
         self.btn_login.clicked.connect(self.start_login)
         self.btn_run.clicked.connect(self.start_run)
         self.btn_stop.clicked.connect(self.stop)
+        self.btn_login_done.clicked.connect(self.confirm_login)
         self.btn_save.clicked.connect(lambda: self.save_form(notify=True))
 
     @staticmethod
@@ -1380,6 +1386,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(running)
         self.a_run.setEnabled(not running)
         self.a_stop.setEnabled(running)
+        self.btn_login_done.setVisible(what == "login")
         if what == "resumes":
             text = "📄 Читаю резюме на hh…"
         elif what == "login":
@@ -1414,6 +1421,11 @@ class MainWindow(QMainWindow):
         eng = self._new_engine()
         self.tabs.setCurrentIndex(0)
         self._start_worker(eng.login, "login")
+
+    def confirm_login(self):
+        if self.engine and self.job == "login":
+            self.engine.login_confirm.set()
+            self.log("Проверяю вход в hh…")
 
     def start_run(self):
         if self.busy():
