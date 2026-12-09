@@ -22,14 +22,17 @@ from PySide6.QtCore import QObject, QThread, QTime, QTimer, QUrl, Qt, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
+    QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QRadioButton,
     QScrollArea, QSpinBox, QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTabWidget,
     QTimeEdit, QVBoxLayout, QWidget,
 )
 
 import appconfig
+import letters
+import local_llm
 from engine import Engine
 from storage import Store
 from telegram_bot import TG, get_me
@@ -244,6 +247,234 @@ class TelegramWizard(QDialog):
         self.find_timer.stop()
         if self.tg:
             self.tg.stop()
+        super().done(r)
+
+
+# ───────────────────────── окно «Нейросеть» ─────────────────────────
+class DownloadWorker(QThread):
+    progress = Signal(object, object)
+    done = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.stop = threading.Event()
+
+    def run(self):
+        try:
+            local_llm.download(lambda d, t: self.progress.emit(d, t), self.stop)
+            self.done.emit("ok")
+        except local_llm.Cancelled:
+            self.done.emit("cancel")
+        except Exception as e:  # noqa: BLE001
+            log.exception("download")
+            self.done.emit(f"Ошибка: {e}")
+
+
+class AIDialog(QDialog):
+    """Выбор: шаблон / встроенная модель / Claude API. Скачивание модели, ввод и проверка ключа."""
+
+    def __init__(self, parent, letter_cfg: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Нейросеть для сопроводительных писем")
+        self.setMinimumSize(660, 780)
+        self.cfg = dict(letter_cfg)
+        self.dl: DownloadWorker | None = None
+        self.test_worker: Worker | None = None
+        lay = QVBoxLayout(self)
+
+        self.rb_tpl = QRadioButton("Без нейросети — по шаблону")
+        self.rb_local = QRadioButton("Встроенная нейросеть — бесплатно, работает на этом компьютере")
+        self.rb_claude = QRadioButton("Claude API — пишет лучше, нужен свой ключ (платно, доли цента за письмо)")
+        grp = QButtonGroup(self)
+        for rb in (self.rb_tpl, self.rb_local, self.rb_claude):
+            grp.addButton(rb)
+            lay.addWidget(rb)
+
+        # --- встроенная ---
+        self.g_local = QGroupBox(f"Встроенная модель: {local_llm.MODEL_NAME}")
+        gl = QVBoxLayout(self.g_local)
+        gl.addWidget(hint(f"Скачивается один раз ({local_llm.MODEL_SIZE_HUMAN}), потом работает без интернета "
+                          "и без ключей. Нужно ~4 ГБ свободной памяти. Одно письмо пишется 20–60 секунд, "
+                          "качество проще, чем у Claude, но для сопроводительных писем хватает."))
+        self.lbl_local = QLabel()
+        gl.addWidget(self.lbl_local)
+        self.pb = QProgressBar()
+        self.pb.setVisible(False)
+        gl.addWidget(self.pb)
+        row = QHBoxLayout()
+        self.b_dl = QPushButton("Скачать модель")
+        self.b_del = QPushButton("Удалить модель")
+        row.addWidget(self.b_dl)
+        row.addWidget(self.b_del)
+        row.addStretch()
+        gl.addLayout(row)
+        lay.addWidget(self.g_local)
+
+        # --- Claude ---
+        self.g_claude = QGroupBox("Claude API")
+        cl = QVBoxLayout(self.g_claude)
+        fl = QFormLayout()
+        cl.addWidget(hint("Ключ создаётся в консоли Anthropic: "
+                       "<a href='https://console.anthropic.com/settings/keys'>console.anthropic.com → API keys</a>. "
+                       "Баланс пополняется там же (Billing). API работает из Казахстана, "
+                       "из России — нет. Ключ хранится только на этом компьютере."))
+        cl.addLayout(fl)
+        krow = QHBoxLayout()
+        self.ed_key = QLineEdit(self.cfg.get("anthropic_api_key", ""))
+        self.ed_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_key.setPlaceholderText("sk-ant-…")
+        self.chk_show = QCheckBox("показать")
+        self.chk_show.toggled.connect(lambda on: self.ed_key.setEchoMode(
+            QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password))
+        krow.addWidget(self.ed_key, 1)
+        krow.addWidget(self.chk_show)
+        fl.addRow("Ключ:", krow)
+        self.cb_model = combo(letters.CLAUDE_MODELS)
+        set_combo(self.cb_model, self.cfg.get("model", "claude-haiku-5-5"))
+        fl.addRow("Модель:", self.cb_model)
+        crow = QHBoxLayout()
+        self.b_check = QPushButton("Проверить ключ")
+        self.lbl_check = QLabel()
+        crow.addWidget(self.b_check)
+        crow.addWidget(self.lbl_check, 1)
+        fl.addRow("", crow)
+        lay.addWidget(self.g_claude)
+
+        # --- пробное письмо ---
+        trow = QHBoxLayout()
+        self.b_test = QPushButton("✉️ Написать пробное письмо")
+        self.lbl_test = QLabel()
+        trow.addWidget(self.b_test)
+        trow.addWidget(self.lbl_test, 1)
+        lay.addLayout(trow)
+        self.out = QPlainTextEdit()
+        self.out.setReadOnly(True)
+        self.out.setPlaceholderText("Здесь появится пример письма на тестовую вакансию «Python-разработчик»")
+        self.out.setMinimumHeight(140)
+        lay.addWidget(self.out)
+
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        bb.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
+        bb.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+        mode = letters.norm_mode(self.cfg.get("mode"))
+        {"local": self.rb_local, "claude": self.rb_claude}.get(mode, self.rb_tpl).setChecked(True)
+        for rb in (self.rb_tpl, self.rb_local, self.rb_claude):
+            rb.toggled.connect(self._sync)
+        self.b_dl.clicked.connect(self._download)
+        self.b_del.clicked.connect(self._delete)
+        self.b_check.clicked.connect(self._check)
+        self.b_test.clicked.connect(self._test)
+        self._refresh_local()
+        self._sync()
+
+    def mode(self) -> str:
+        return "local" if self.rb_local.isChecked() else "claude" if self.rb_claude.isChecked() else "template"
+
+    def result_cfg(self) -> dict:
+        return {"mode": self.mode(), "anthropic_api_key": self.ed_key.text().strip(),
+                "model": self.cb_model.currentData()}
+
+    def _sync(self):
+        self.g_local.setEnabled(self.rb_local.isChecked())
+        self.g_claude.setEnabled(self.rb_claude.isChecked())
+
+    def _refresh_local(self):
+        busy = bool(self.dl and self.dl.isRunning())
+        if not local_llm.runtime_available():
+            self.lbl_local.setText("⚠️ В этой сборке нет движка llama.cpp — встроенная модель недоступна.")
+            self.b_dl.setEnabled(False)
+            self.b_del.setEnabled(local_llm.is_downloaded())
+            return
+        if busy:
+            return
+        if local_llm.is_downloaded():
+            self.lbl_local.setText("✅ Модель скачана и готова к работе")
+            self.b_dl.setEnabled(False)
+            self.b_dl.setText("Скачать модель")
+            self.b_del.setEnabled(True)
+        else:
+            part = local_llm.model_path().with_suffix(".part")
+            self.lbl_local.setText("Модель не скачана" + (" (есть недокачанный файл — продолжу с места остановки)"
+                                                          if part.exists() else ""))
+            self.b_dl.setEnabled(True)
+            self.b_del.setEnabled(part.exists())
+
+    def _download(self):
+        if self.dl and self.dl.isRunning():
+            self.dl.stop.set()
+            return
+        self.dl = DownloadWorker()
+        self.dl.progress.connect(self._on_progress)
+        self.dl.done.connect(self._on_done)
+        self.pb.setVisible(True)
+        self.pb.setRange(0, 0)
+        self.b_dl.setText("Остановить")
+        self.b_del.setEnabled(False)
+        self.lbl_local.setText("Скачиваю…")
+        self.dl.start()
+
+    def _on_progress(self, done, total):
+        if total:
+            self.pb.setRange(0, 1000)
+            self.pb.setValue(int(done * 1000 / total))
+            self.lbl_local.setText(f"Скачиваю… {done / 1e9:.2f} из {total / 1e9:.2f} ГБ")
+
+    def _on_done(self, res: str):
+        self.pb.setVisible(False)
+        self.b_dl.setText("Скачать модель")
+        if res.startswith("Ошибка"):
+            QMessageBox.warning(self, "Скачивание", res + "\n\nМожно нажать «Скачать» ещё раз — "
+                                "загрузка продолжится с места остановки.")
+        self._refresh_local()
+
+    def _delete(self):
+        if QMessageBox.question(self, "Удалить модель", "Удалить скачанную модель (освободит ~2,5 ГБ)?") \
+                == QMessageBox.StandardButton.Yes:
+            local_llm.delete_model()
+            self._refresh_local()
+
+    def _check(self):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        ok, msg = letters.check_claude_key(self.ed_key.text(), self.cb_model.currentData())
+        QApplication.restoreOverrideCursor()
+        self.lbl_check.setText(("✅ " if ok else "❌ ") + msg)
+
+    def _test(self):
+        if self.test_worker and self.test_worker.isRunning():
+            return
+        from parsers import Vacancy
+        parent_cfg = self.parent().cfg["letter"] if self.parent() else {}
+        cfg = {**parent_cfg, **self.result_cfg()}
+        v = Vacancy(id="0", url="", title="Python-разработчик (backend)", company="ТОО «Пример»",
+                    description=("Ищем backend-разработчика. Требования: Python 3, Django или FastAPI, "
+                                 "PostgreSQL, Docker, опыт от 2 лет. Будет плюсом: Redis, Celery. "
+                                 "Задачи: разработка API для мобильного приложения, оптимизация запросов. "
+                                 "График 5/2 с 9:00 до 18:00, гибрид."))
+        self.lbl_test.setText("Пишу… (встроенной модели нужно до минуты)" if cfg["mode"] == "local" else "Пишу…")
+        self.b_test.setEnabled(False)
+        self.test_worker = Worker(lambda: "\n".join(reversed(letters.make_letter(v, cfg))))
+        self.test_worker.result.connect(self._on_test)
+        self.test_worker.start()
+
+    def _on_test(self, res: str):
+        src, _, text = res.partition("\n")
+        self.out.setPlainText(text)
+        self.lbl_test.setText(f"Написано: {src}")
+        self.b_test.setEnabled(True)
+
+    def done(self, r):
+        if self.dl and self.dl.isRunning():
+            if QMessageBox.question(self, "Скачивание", "Модель ещё качается. Остановить загрузку?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
+            self.dl.stop.set()
+            self.dl.wait(5000)
+        if self.test_worker and self.test_worker.isRunning():
+            self.test_worker.wait(120000)
         super().done(r)
 
 
@@ -496,8 +727,12 @@ class MainWindow(QMainWindow):
         fl = QFormLayout(w)
         self.cb_letter_send = combo([("Только если работодатель требует", "required"),
                                      ("Всегда", "always"), ("Никогда", "never")])
-        self.cb_letter_mode = combo([("По шаблону", "template"),
-                                     ("Нейросеть (Claude API), при ошибке — шаблон", "llm")])
+        ai_row = QHBoxLayout()
+        self.lbl_ai = QLabel()
+        b_ai = QPushButton("🤖 Нейросеть…")
+        b_ai.clicked.connect(self.open_ai_dialog)
+        ai_row.addWidget(self.lbl_ai, 1)
+        ai_row.addWidget(b_ai)
         self.ed_name = QLineEdit()
         self.ed_skills = QLineEdit()
         self.ed_skills.setPlaceholderText("Python, Django, SQL, Docker")
@@ -505,13 +740,10 @@ class MainWindow(QMainWindow):
         self.ed_template.setMinimumHeight(140)
         self.ed_about = QPlainTextEdit()
         self.ed_about.setMinimumHeight(90)
-        self.ed_about.setPlaceholderText("Коротко о себе: опыт, стек, достижения — для нейросети")
-        self.ed_api_key = QLineEdit()
-        self.ed_api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ed_api_key.setPlaceholderText("sk-ant-… (только для режима «Нейросеть»)")
+        self.ed_about.setPlaceholderText("Коротко о себе: опыт, стек, достижения. Нейросеть берёт факты только отсюда")
         b_prev = QPushButton("Предпросмотр шаблона")
         fl.addRow("Когда писать письмо:", self.cb_letter_send)
-        fl.addRow("Как писать:", self.cb_letter_mode)
+        fl.addRow("Кто пишет письмо:", ai_row)
         fl.addRow("Имя (подпись):", self.ed_name)
         fl.addRow("Мои навыки:", self.ed_skills)
         fl.addRow("Шаблон:", self.ed_template)
@@ -519,7 +751,8 @@ class MainWindow(QMainWindow):
                            "{skills} — твои навыки, которые есть в описании вакансии, {name} — имя."))
         fl.addRow("", b_prev)
         fl.addRow("О себе (для нейросети):", self.ed_about)
-        fl.addRow("Ключ Claude API:", self.ed_api_key)
+        fl.addRow("", hint("«О себе» и «Мои навыки» нейросеть использует, чтобы писать письмо под каждую "
+                           "вакансию. Шаблон ниже нужен, когда нейросеть выключена или недоступна."))
 
         def preview():
             from letters import make_letter
@@ -841,12 +1074,11 @@ class MainWindow(QMainWindow):
 
         L = c["letter"]
         set_combo(self.cb_letter_send, L.get("send", "required"))
-        set_combo(self.cb_letter_mode, L.get("mode", "template"))
         self.ed_name.setText(L.get("my_name", ""))
         self.ed_skills.setText(join_csv(L.get("my_skills")))
         self.ed_template.setPlainText(L.get("template", ""))
         self.ed_about.setPlainText(L.get("about", ""))
-        self.ed_api_key.setText(L.get("anthropic_api_key", ""))
+        self.update_ai_label()
 
         T = c["telegram"]
         self.ed_token.setText(T.get("bot_token", ""))
@@ -892,10 +1124,9 @@ class MainWindow(QMainWindow):
         f["description_must_include_any"] = split_csv(self.ed_desc_must.text())
         f["description_exclude"] = split_csv(self.ed_desc_ex.text())
         c["letter"].update({
-            "send": self.cb_letter_send.currentData(), "mode": self.cb_letter_mode.currentData(),
+            "send": self.cb_letter_send.currentData(),
             "my_name": self.ed_name.text().strip(), "my_skills": split_csv(self.ed_skills.text()),
-            "template": self.ed_template.toPlainText(), "about": self.ed_about.toPlainText(),
-            "anthropic_api_key": self.ed_api_key.text().strip()})
+            "template": self.ed_template.toPlainText(), "about": self.ed_about.toPlainText()})
         c["telegram"] = {"bot_token": self.ed_token.text().strip(), "chat_id": self.ed_chat.text().strip(),
                          "notify_skipped": self.cb_notify.currentData()}
         lo, hi = sorted((self.sp_delay_lo.value(), self.sp_delay_hi.value()))
@@ -932,6 +1163,27 @@ class MainWindow(QMainWindow):
         if moved:
             self.cfg["blacklist"] = {k: [] for k in bl}
             appconfig.save(self.cfg)
+
+    # ---------- нейросеть ----------
+    def update_ai_label(self):
+        L = self.cfg["letter"]
+        mode = letters.norm_mode(L.get("mode"))
+        if mode == "local":
+            text = ("Встроенная нейросеть ✓" if local_llm.is_downloaded()
+                    else "Встроенная нейросеть — модель не скачана, пока пишет шаблон")
+        elif mode == "claude":
+            text = "Claude API ✓" if L.get("anthropic_api_key") else "Claude API — ключ не указан, пока пишет шаблон"
+        else:
+            text = "Шаблон (без нейросети)"
+        self.lbl_ai.setText(text)
+
+    def open_ai_dialog(self):
+        self.collect_form()
+        dlg = AIDialog(self, self.cfg["letter"])
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.cfg["letter"].update(dlg.result_cfg())
+            self.save_form()
+        self.update_ai_label()
 
     # ---------- Telegram ----------
     def restart_tg(self):
