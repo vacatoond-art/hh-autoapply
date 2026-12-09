@@ -18,7 +18,7 @@ F = {
 
 def make(**kw):
     base = dict(id="1", url="u", title="Python разработчик", company="ТОО Ромашка",
-                salary_text="от 800 000 до 1 000 000 ₸ на руки",
+                salary_text="от 800 000 до 1 000 000 ₸ на руки",
                 info_text="График: 5/2\nРабочие часы: 8\nФормат работы: гибрид",
                 description="Работа с 9:00 до 18:00. Python, Django.")
     base.update(kw)
@@ -28,7 +28,7 @@ def make(**kw):
 def test_salary():
     s = parse_salary("от 300 000 до 400 000 ₽ за месяц, до вычета налогов")
     assert (s.frm, s.to, s.currency, s.gross) == (300000, 400000, "RUR", True)
-    s = parse_salary("до 500 000 ₸ на руки")
+    s = parse_salary("до 500 000 ₸ на руки")
     assert (s.frm, s.to, s.currency, s.gross) == (None, 500000, "KZT", False)
     assert parse_salary("Уровень дохода не указан") is None
     assert parse_salary("от 500 ₽ за час").period == "hour"
