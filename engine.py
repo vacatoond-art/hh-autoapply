@@ -142,6 +142,11 @@ class Engine:
             return "error"
         finally:
             self._close()
+            try:
+                import local_llm
+                local_llm.unload()   # освобождаем память встроенной модели
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---------- один проход ----------
     def cycle(self, dry: bool) -> bool:
