@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import logging.handlers
 import os
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 import appconfig
 import letters
 import local_llm
+import profile_from_resume as pfr
 from engine import Engine
 from storage import Store
 from telegram_bot import TG, get_me
@@ -478,6 +480,150 @@ class AIDialog(QDialog):
         super().done(r)
 
 
+class ResumeDialog(QDialog):
+    """Резюме с hh → имя, навыки, «о себе», шаблон, поиск, зарплата. Одна кнопка «Применить»."""
+
+    def __init__(self, parent, sugs: list[dict], letter_cfg: dict, cur_salary: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Настройка по резюме с hh")
+        self.setMinimumSize(700, 760)
+        self.sugs = sugs
+        self.letter_cfg = letter_cfg
+        self.cur_salary = cur_salary
+        self.ai: Worker | None = None
+        self.improved: dict[int, dict] = {}
+        lay = QVBoxLayout(self)
+        lay.addWidget(hint("<b>Я прочитал твоё резюме на hh</b> и заполнил всё сам. "
+                           "Проверь, при желании поправь, и нажми «Применить»."))
+        fl = QFormLayout()
+        self.cb = QComboBox()
+        for i, sg in enumerate(sugs):
+            self.cb.addItem(sg.get("resume_title") or f"Резюме {i + 1}", i)
+        if len(sugs) > 1:
+            fl.addRow("Резюме для откликов:", self.cb)
+        else:
+            self.cb.setVisible(False)
+        self.ed_name = QLineEdit()
+        self.ed_skills = QLineEdit()
+        self.ed_about = QPlainTextEdit()
+        self.ed_about.setMinimumHeight(110)
+        self.ed_tpl = QPlainTextEdit()
+        self.ed_tpl.setMinimumHeight(130)
+        fl.addRow("Имя (подпись):", self.ed_name)
+        fl.addRow("Навыки:", self.ed_skills)
+        fl.addRow("О себе:", self.ed_about)
+        fl.addRow("Шаблон письма:", self.ed_tpl)
+        lay.addLayout(fl)
+        arow = QHBoxLayout()
+        self.lbl_ai = QLabel()
+        self.lbl_ai.setWordWrap(True)
+        self.b_ai = QPushButton("✨ Переписать нейросетью")
+        arow.addWidget(self.lbl_ai, 1)
+        arow.addWidget(self.b_ai)
+        lay.addLayout(arow)
+        self.chk_search = QCheckBox("Искать вакансии, которые hh сам подбирает под это резюме")
+        self.chk_search.setChecked(True)
+        self.chk_salary = QCheckBox()
+        lay.addWidget(self.chk_search)
+        lay.addWidget(self.chk_salary)
+        bb = QDialogButtonBox()
+        bb.addButton("Применить", QDialogButtonBox.ButtonRole.AcceptRole)
+        bb.addButton("Не сейчас", QDialogButtonBox.ButtonRole.RejectRole)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.cb.currentIndexChanged.connect(self._fill)
+        self.b_ai.clicked.connect(self._improve)
+        self._fill()
+        ok, _ = letters.ai_ready(letter_cfg)
+        if ok:
+            QTimer.singleShot(200, self._improve)
+
+    def cur(self) -> dict:
+        i = self.cb.currentData() or 0
+        return self.improved.get(i) or self.sugs[i]
+
+    def _fill(self):
+        sg = self.cur()
+        self.ed_name.setText(sg.get("my_name", ""))
+        self.ed_skills.setText(join_csv(sg.get("my_skills")))
+        self.ed_about.setPlainText(sg.get("about", ""))
+        self.ed_tpl.setPlainText(sg.get("template", ""))
+        mins = sg.get("salary_min") or {}
+        if mins:
+            cur, amount = next(iter(mins.items()))
+            sym = {"KZT": "₸", "RUR": "₽", "USD": "$"}.get(cur, cur)
+            amount_s = f"{int(amount):,}".replace(",", " ")
+            self.chk_salary.setText(f"Не откликаться, если зарплата ниже желаемой из резюме: {amount_s} {sym}")
+            self.chk_salary.setChecked(not self.cur_salary.get(cur))
+            self.chk_salary.setVisible(cur in ("KZT", "RUR", "USD"))
+        else:
+            self.chk_salary.setVisible(False)
+            self.chk_salary.setChecked(False)
+        ok, why = letters.ai_ready(self.letter_cfg)
+        if self.ai and self.ai.isRunning():
+            return
+        if sg.get("source") == "нейросеть":
+            self.lbl_ai.setText("✅ «О себе» и шаблон написаны нейросетью")
+        elif ok:
+            self.lbl_ai.setText("Собрано по правилам. Нейросеть может написать живее.")
+        else:
+            self.lbl_ai.setText(f"Собрано по правилам ({why}). Включить нейросеть: вкладка «Письмо» → "
+                                "«🤖 Нейросеть…».")
+        self.b_ai.setEnabled(ok)
+
+    def _improve(self):
+        if self.ai and self.ai.isRunning():
+            return
+        i = self.cb.currentData() or 0
+        base = dict(self.sugs[i])
+        base["my_name"], base["my_skills"] = self.ed_name.text(), split_csv(self.ed_skills.text())
+        self.b_ai.setEnabled(False)
+        self.lbl_ai.setText("✨ Нейросеть пишет «О себе» и шаблон… (встроенной — до пары минут)")
+
+        def job():
+            try:
+                return json.dumps({"ok": True, "i": i, "res": pfr.ai_improve(base, self.letter_cfg)},
+                                  ensure_ascii=False)
+            except Exception as e:  # noqa: BLE001
+                log.warning("ai_improve: %s", e)
+                return json.dumps({"ok": False, "err": str(e)}, ensure_ascii=False)
+        self.ai = Worker(job)
+        self.ai.result.connect(self._on_ai)
+        self.ai.start()
+
+    def _on_ai(self, res: str):
+        try:
+            d = json.loads(res)
+        except ValueError:
+            d = {"ok": False, "err": res}
+        if d.get("ok"):
+            self.improved[d["i"]] = d["res"]
+            if (self.cb.currentData() or 0) == d["i"]:
+                self.ed_about.setPlainText(d["res"]["about"])
+                self.ed_tpl.setPlainText(d["res"]["template"])
+            self.lbl_ai.setText("✅ «О себе» и шаблон написаны нейросетью")
+        else:
+            self.lbl_ai.setText(f"Нейросеть не справилась ({d.get('err', '')[:120]}) — оставил вариант по правилам")
+        self.b_ai.setEnabled(True)
+
+    def result_data(self) -> dict:
+        sg = self.cur()
+        return {"resume_title": sg.get("resume_title", ""), "my_name": self.ed_name.text().strip(),
+                "my_skills": split_csv(self.ed_skills.text()),
+                "about": self.ed_about.toPlainText().strip(),
+                "template": pfr.safe_template(self.ed_tpl.toPlainText()),
+                "search_url": sg.get("search_url") if self.chk_search.isChecked() else "",
+                "salary_min": (sg.get("salary_min") or {}) if self.chk_salary.isChecked() else {}}
+
+    def done(self, r):
+        if self.ai and self.ai.isRunning():
+            self.lbl_ai.setText("Жду, пока нейросеть допишет…")
+            QApplication.processEvents()
+            self.ai.wait(180000)
+        super().done(r)
+
+
 # ───────────────────────── главное окно ─────────────────────────
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -593,6 +739,12 @@ class MainWindow(QMainWindow):
         form.addRow("Страниц выдачи на поиск:", self.sp_pages)
         lay.addLayout(form)
 
+        b_res = QPushButton("📄 Подобрать поиск по моему резюме на hh")
+        b_res.setMinimumHeight(34)
+        b_res.clicked.connect(self.start_read_resumes)
+        lay.addWidget(b_res)
+        lay.addWidget(hint("Самый простой вариант: hh сам подбирает вакансии под твоё резюме. "
+                           "Или настрой поиск вручную:"))
         lay.addWidget(hint("Настрой поиск прямо на сайте hh со всеми его фильтрами "
                            "(город, опыт, «только с зарплатой», удалёнка…), скопируй адрес из "
                            "строки браузера и добавь сюда. Можно несколько поисков."))
@@ -742,6 +894,11 @@ class MainWindow(QMainWindow):
         self.ed_about.setMinimumHeight(90)
         self.ed_about.setPlaceholderText("Коротко о себе: опыт, стек, достижения. Нейросеть берёт факты только отсюда")
         b_prev = QPushButton("Предпросмотр шаблона")
+        b_res = QPushButton("📄 Заполнить из моего резюме на hh")
+        b_res.setMinimumHeight(34)
+        b_res.clicked.connect(self.start_read_resumes)
+        fl.addRow("", b_res)
+        fl.addRow("", hint("Прочитаю резюме и сам заполню имя, навыки, «о себе» и шаблон письма."))
         fl.addRow("Когда писать письмо:", self.cb_letter_send)
         fl.addRow("Кто пишет письмо:", ai_row)
         fl.addRow("Имя (подпись):", self.ed_name)
@@ -1223,7 +1380,9 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(running)
         self.a_run.setEnabled(not running)
         self.a_stop.setEnabled(running)
-        if what == "login":
+        if what == "resumes":
+            text = "📄 Читаю резюме на hh…"
+        elif what == "login":
             text = "🔑 Вход в hh — войди в открывшемся окне браузера"
         elif what == "run":
             text = "🟢 Работает: тест без откликов" if self.chk_dry.isChecked() else "🟢 Работает: поиск и отклик"
@@ -1242,6 +1401,7 @@ class MainWindow(QMainWindow):
         return self.engine
 
     def _start_worker(self, fn, what: str):
+        self.job = what
         self.worker = Worker(fn)
         self.worker.result.connect(self.on_done)
         self.set_busy(what)
@@ -1272,6 +1432,50 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(0)
         self._start_worker(lambda: eng.run(dry=dry, repeat=repeat), "run")
 
+    def start_read_resumes(self):
+        if self.busy():
+            QMessageBox.information(self, "Резюме", "Сначала дождись окончания текущей работы или нажми «Стоп».")
+            return
+        self.save_form()
+        eng = self._new_engine()
+        self.tabs.setCurrentIndex(0)
+        self._start_worker(eng.read_resumes, "resumes")
+
+    def show_resume_dialog(self) -> bool:
+        try:
+            sugs = json.loads(self.store.get_state("resume_suggestions") or "[]")
+        except ValueError:
+            sugs = []
+        if not sugs:
+            return False
+        self.show_window()
+        self.collect_form()
+        cur_sal = {k.upper(): v for k, v in
+                   (self.cfg["filters"]["salary"].get("min_by_currency") or {}).items()}
+        dlg = ResumeDialog(self, sugs, self.cfg["letter"], cur_sal)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.apply_resume(dlg.result_data())
+        return True
+
+    def apply_resume(self, d: dict):
+        self.ed_resume.setText(d["resume_title"])
+        self.ed_name.setText(d["my_name"])
+        self.ed_skills.setText(join_csv(d["my_skills"]))
+        self.ed_about.setPlainText(d["about"])
+        if d["template"]:
+            self.ed_template.setPlainText(d["template"])
+        if d["search_url"] and not self.lst_searches.findItems(d["search_url"], Qt.MatchFlag.MatchExactly):
+            self.lst_searches.addItem(d["search_url"])
+        spins = {"KZT": self.sp_kzt, "RUR": self.sp_rur, "USD": self.sp_usd}
+        for cur, amount in (d["salary_min"] or {}).items():
+            if cur in spins:
+                spins[cur].setValue(int(amount))
+        self.save_form()
+        self.log("📄 Настройки заполнены по резюме: имя, навыки, «о себе», шаблон письма"
+                 + (", поиск по резюме" if d["search_url"] else "")
+                 + (", минимальная зарплата" if d["salary_min"] else ""))
+        self.statusBar().showMessage("Готово: настройки заполнены по резюме", 5000)
+
     def stop(self):
         if self.busy():
             self.stop_event.set()
@@ -1279,9 +1483,17 @@ class MainWindow(QMainWindow):
             self.btn_stop.setEnabled(False)
 
     def on_done(self, res: str):
+        job = getattr(self, "job", "")
         self.engine = None
         self.set_busy(None)
         self.refresh_live()
+        if (job == "login" and res == "True") or res == "resumes_ok":
+            if not self.quitting:
+                self.show_resume_dialog()
+            return
+        if res == "error" and job == "resumes" and not self.quitting:
+            QMessageBox.warning(self, "Резюме", "Не получилось прочитать резюме — подробности в журнале.")
+            return
         if res == "need_login" and not self.quitting:
             self.show_window()
             if QMessageBox.question(self, "Вход в hh", "Не выполнен вход в hh. Войти сейчас?") \
