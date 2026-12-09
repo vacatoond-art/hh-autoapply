@@ -50,6 +50,15 @@ SELECTORS = {
     "after_letter_input": '[data-qa="vacancy-response-letter-informer"] textarea',
     "after_letter_submit": '[data-qa="vacancy-response-letter-submit"]',
     "questions": '[data-qa="task-body"], [data-qa="employer-asking-for-test"]',
+    # резюме
+    "resume_link": 'a[href*="/resume/"]',
+    "r_name": '[data-qa="resume-personal-name"]',
+    "r_title": '[data-qa="resume-block-title-position"]',
+    "r_salary": '[data-qa="resume-block-salary"]',
+    "r_skills": '[data-qa="skills-table"] [data-qa="bloko-tag__text"], [data-qa="skills-element"]',
+    "r_about": '[data-qa="resume-block-skills-content"]',
+    "r_experience": '[data-qa="resume-block-experience"]',
+    "r_position": '[data-qa="resume-block-experience-position"]',
     # служебное
     "captcha": '[data-qa="account-captcha-input"], img[src*="captcha"]',
 }
@@ -202,6 +211,52 @@ class HH:
                 self.notify("✅ Капча пройдена, продолжаю")
                 return
         raise CaptchaError("капчу не решили вовремя")
+
+    # ---------- резюме ----------
+    def list_resumes(self) -> list[dict]:
+        """Резюме пользователя: [{id, title, url, match_url}]."""
+        self.goto(f"{self.base}/applicant/resumes")
+        out: dict[str, dict] = {}
+        links = self.page.locator(self.S["resume_link"])
+        for i in range(min(links.count(), 200)):
+            a = links.nth(i)
+            href = a.get_attribute("href") or ""
+            m = re.search(r"/resume/([0-9a-f]{16,})", href)
+            if not m or "/edit" in href:
+                continue
+            rid = m.group(1)
+            text = re.sub(r"\s+", " ", a.inner_text()).strip()
+            r = out.setdefault(rid, {"id": rid, "title": "", "url": f"{self.base}/resume/{rid}",
+                                     "match_url": ""})
+            if text and not r["title"] and len(text) < 150:
+                r["title"] = text
+        # ссылки «подходящие вакансии» на странице резюме
+        sl = self.page.locator('a[href*="/search/vacancy"][href*="resume="]')
+        for i in range(min(sl.count(), 50)):
+            href = sl.nth(i).get_attribute("href") or ""
+            m = re.search(r"resume=([0-9a-f]{16,})", href)
+            if m and m.group(1) in out and not out[m.group(1)]["match_url"]:
+                out[m.group(1)]["match_url"] = href if href.startswith("http") else self.base + href
+        return list(out.values())
+
+    def read_resume(self, rid: str) -> dict:
+        """Сырые данные резюме: что нашлось на странице. Разбор — в profile_from_resume.py."""
+        self.goto(f"{self.base}/resume/{rid}")
+        d = {"id": rid, "url": self.page.url}
+        for key in ("r_name", "r_title", "r_salary", "r_about", "r_experience"):
+            d[key[2:]] = self._text(key)
+        d["skills"] = [t.strip() for t in self.page.locator(self.S["r_skills"]).all_inner_texts()
+                       if t.strip()]
+        d["positions"] = [t.strip() for t in self.page.locator(self.S["r_position"]).all_inner_texts()
+                          if t.strip()][:6]
+        d["full_text"] = self._text("info")[:20000]
+        try:
+            d["state"] = self.page.evaluate(
+                "() => { const t = document.querySelector('#HH-Lux-InitialState');"
+                " return t ? t.textContent || t.innerHTML : ''; }")[:3_000_000]
+        except Exception:  # noqa: BLE001
+            d["state"] = ""
+        return d
 
     # ---------- поиск ----------
     def search(self, url: str, max_pages: int) -> list[dict]:
