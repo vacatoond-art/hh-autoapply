@@ -47,6 +47,8 @@ DEFAULTS: dict = {
                      "У меня есть практический опыт с {skills}.\n"
                      "Буду рад обсудить, чем могу быть полезен команде.\n{name}"),
         "about": "", "model": "claude-haiku-5-5", "anthropic_api_key": "",
+        # согласование письма в Telegram перед отправкой
+        "approve": False, "approve_timeout_min": 30, "approve_on_timeout": "skip",
     },
     "telegram": {"bot_token": "", "chat_id": "", "notify_skipped": "summary"},
     "limits": {"daily_max": 150, "per_run_max": 30, "interval_minutes": 60,

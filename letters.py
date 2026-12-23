@@ -20,6 +20,18 @@ CLAUDE_MODELS = [("Claude Haiku — быстро и дёшево", "claude-haiku
 MODES = {"template": "шаблон", "local": "встроенная нейросеть", "claude": "Claude"}
 
 
+class LetterRejected(Exception):
+    """Письмо не согласовано в Telegram: отклик не отправляем.
+
+    status: skipped (нажали «Пропустить») | manual (не дождались ответа) | stop (нажали «Стоп»)
+    """
+
+    def __init__(self, status: str, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
 class _Safe(dict):
     def __missing__(self, key):
         return ""

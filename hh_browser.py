@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
-from letters import make_letter
+from letters import LetterRejected, make_letter
 from parsers import Vacancy
 
 log = logging.getLogger("hh")
@@ -75,7 +75,7 @@ LETTER_REQUIRED = re.compile(r"письм\w*[^.]{0,40}обязател|обяз�
 
 @dataclass
 class ApplyResult:
-    status: str            # applied | manual | failed | limit
+    status: str            # applied | manual | failed | limit | rejected
     detail: str = ""
     letter: str = ""
     letter_src: str = ""
@@ -109,6 +109,8 @@ class HH:
         self.channel = b.get("channel", "msedge")  # msedge | chrome | chromium
         self.shots_dir = Path(cfg.get("screenshots_dir", "screenshots"))
         self._pw = self.ctx = self.page = None
+        # (v, письмо, источник) -> (письмо, источник); может бросить LetterRejected
+        self.letter_approver = None
 
     # ---------- жизненный цикл ----------
     def start(self, headless: bool | None = None):
@@ -452,7 +454,25 @@ class HH:
         except Exception:  # noqa: BLE001
             return False
 
+    def _make_letter(self, v: Vacancy, letter_cfg: dict) -> tuple[str, str]:
+        letter, src = make_letter(v, letter_cfg)
+        if self.letter_approver:
+            letter, src = self.letter_approver(v, letter, src)
+        return letter, src
+
     def apply(self, v: Vacancy, letter_cfg: dict, resume_title: str = "") -> ApplyResult:
+        try:
+            return self._apply(v, letter_cfg, resume_title)
+        except LetterRejected as e:
+            close = self._visible("popup_close")
+            try:
+                if close:
+                    close.click()
+            except Exception:  # noqa: BLE001
+                pass
+            return ApplyResult("rejected", e.detail, letter_src=e.status)
+
+    def _apply(self, v: Vacancy, letter_cfg: dict, resume_title: str = "") -> ApplyResult:
         policy = letter_cfg.get("send", "required")  # always | required | never
         if f"/vacancy/{v.id}" not in self.page.url:
             self.goto(v.url)
@@ -506,7 +526,7 @@ class HH:
                     close.click()
                 return ApplyResult("manual", "обязательно письмо, а письма отключены (letter.send: never)")
             if field is not None and (policy == "always" or required):
-                letter, src = make_letter(v, letter_cfg)
+                letter, src = self._make_letter(v, letter_cfg)
                 self._type_letter(field, letter)
             elif required:
                 return ApplyResult("failed", "hh просит письмо, но поле для него не нашлось", letter, src)
@@ -530,7 +550,7 @@ class HH:
                         self._sleep(1, 2)
                         field = self._letter_field(self.page)
                 if field is not None:
-                    letter, src = make_letter(v, letter_cfg)
+                    letter, src = self._make_letter(v, letter_cfg)
                     self._type_letter(field, letter)
                     submit = self._submit_button(form) or self._submit_button(self.page)
                     if submit:
@@ -540,12 +560,18 @@ class HH:
             # быстрый отклик уже ушёл — hh предлагает дописать письмо
             inp = self._visible("after_letter_input")
             if inp:
-                letter, src = make_letter(v, letter_cfg)
-                self._type_letter(inp, letter)
-                sub = self._visible("after_letter_submit")
-                if sub:
-                    sub.click()
-                    self._sleep(2, 3)
+                try:
+                    letter, src = self._make_letter(v, letter_cfg)
+                except LetterRejected as e:
+                    if e.status == "stop":
+                        raise
+                    letter = ""   # отклик уже ушёл, просто без письма
+                if letter:
+                    self._type_letter(inp, letter)
+                    sub = self._visible("after_letter_submit")
+                    if sub:
+                        sub.click()
+                        self._sleep(2, 3)
 
         self.check_captcha()
         body = self._page_text()

@@ -26,8 +26,24 @@ HELP = (
     "/ban_word слово — стоп-слово в описании\n"
     "/ban_vacancy 123456 — вакансия в ЧС\n"
     "/unban значение — убрать из ЧС\n"
-    "/bl — показать ЧС"
+    "/bl — показать ЧС\n\n"
+    "<b>Письма на согласование</b>\n"
+    "Под письмом кнопки ✅ Отправить, ✏️ Изменить, 🔄 Переписать, ⏭ Пропустить. "
+    "Чтобы поправить письмо, можно просто ответить на него (Reply) новым текстом."
 )
+
+
+class LetterApproval:
+    """Письмо, которое ждёт решения в Telegram."""
+
+    def __init__(self, key: str, text: str):
+        self.key = key
+        self.text = text
+        self.action = ""          # send | skip | regen
+        self.edited = False
+        self.event = threading.Event()
+        self.msg_ids: list[int] = []
+        self.touched = time.time()  # любое действие продлевает ожидание
 
 
 def esc(s) -> str:
@@ -56,6 +72,10 @@ class TG:
         self._stop = threading.Event()
         self._thread = None
         self.seen_chats: dict[str, str] = {}    # id -> название (для кнопки «Найти мой id»)
+        self.approvals: dict[str, LetterApproval] = {}
+        self._editing: str | None = None        # ключ письма, для которого ждём новый текст
+        self._alock = threading.Lock()
+        self.last_message_id: int | None = None
 
     # ---------- отправка ----------
     def send(self, text: str, buttons: list[list[tuple[str, str]]] | None = None,
@@ -79,6 +99,10 @@ class TG:
                     log.warning("TG send error: %s", r.text[:300])
                     self.last_error = r.json().get("description", r.text[:200])
                     return False
+                try:
+                    self.last_message_id = r.json()["result"]["message_id"]
+                except (ValueError, KeyError, TypeError):
+                    self.last_message_id = None
                 return True
             except requests.RequestException as e:
                 log.warning("TG send failed: %s", e)
@@ -87,6 +111,103 @@ class TG:
         return False
 
     last_error = ""
+
+    def _call(self, method: str, payload: dict):
+        if not self.token:
+            return
+        try:
+            requests.post(f"{self.api}/{method}", json=payload, timeout=15)
+        except requests.RequestException as e:
+            log.warning("TG %s: %s", method, e)
+
+    # ---------- согласование писем ----------
+    @staticmethod
+    def _letter_buttons(key: str):
+        return [[("✅ Отправить", f"la:{key}"), ("✏️ Изменить", f"le:{key}")],
+                [("🔄 Переписать", f"lr:{key}"), ("⏭ Пропустить", f"ls:{key}")]]
+
+    def _post_letter(self, ap: LetterApproval, head_html: str) -> bool:
+        text = f"{head_html}\n\n✉️ <b>Письмо:</b>\n{esc(ap.text)}"
+        if len(text) > 4000:   # длинное описание вакансии не должно съесть письмо
+            text = f"{head_html[:max(200, 3900 - len(esc(ap.text)))]}…\n\n✉️ <b>Письмо:</b>\n{esc(ap.text)}"
+        ok = self.send(text, self._letter_buttons(ap.key))
+        if ok and self.last_message_id:
+            ap.msg_ids.append(self.last_message_id)
+        return ok
+
+    def ask_letter(self, key: str, head_html: str, letter: str) -> LetterApproval | None:
+        """Присылает письмо с кнопками. None — отправить в Telegram не удалось."""
+        ap = LetterApproval(key, letter)
+        with self._alock:
+            self.approvals[key] = ap
+        if not self._post_letter(ap, head_html):
+            with self._alock:
+                self.approvals.pop(key, None)
+            return None
+        return ap
+
+    def repost_letter(self, ap: LetterApproval, head_html: str):
+        """Показать письмо заново (после правки или нового варианта)."""
+        self._clear_buttons(ap)
+        ap.action, ap.touched = "", time.time()
+        ap.event.clear()
+        self._post_letter(ap, head_html)
+
+    def _clear_buttons(self, ap: LetterApproval):
+        for mid in ap.msg_ids:
+            self._call("editMessageReplyMarkup", {"chat_id": self.chat_id, "message_id": mid,
+                                                  "reply_markup": {"inline_keyboard": []}})
+        ap.msg_ids.clear()
+
+    def close_letter(self, ap: LetterApproval, note: str = ""):
+        """Решение принято (или время вышло) — убираем кнопки, пишем итог."""
+        with self._alock:
+            self.approvals.pop(ap.key, None)
+            if self._editing == ap.key:
+                self._editing = None
+        self._clear_buttons(ap)
+        if note:
+            self.send(note)
+
+    def _letter_callback(self, cb: dict, kind: str, key: str):
+        with self._alock:
+            ap = self.approvals.get(key)
+        if not ap:
+            self._answer_cb(cb["id"], "Это письмо уже неактуально")
+            return
+        ap.touched = time.time()
+        if kind == "le":
+            with self._alock:
+                self._editing = key
+            self._answer_cb(cb["id"], "Пришли новый текст письма")
+            payload = {"chat_id": self.chat_id, "parse_mode": "HTML",
+                       "text": "✏️ Пришли новый текст письма одним сообщением — можно скопировать "
+                               "письмо выше, поправить и отправить. /cancel — отмена.",
+                       "reply_markup": {"force_reply": True, "input_field_placeholder": "Текст письма"}}
+            self._call("sendMessage", payload)
+            return
+        ap.action = {"la": "send", "ls": "skip", "lr": "regen"}[kind]
+        self._answer_cb(cb["id"], {"send": "Отправляю отклик", "skip": "Пропускаю",
+                                   "regen": "Пишу новый вариант…"}[ap.action])
+        self._clear_buttons(ap)
+        ap.event.set()
+
+    def _letter_text(self, msg: dict, text: str) -> bool:
+        """Новый текст письма: после «Изменить» или ответом (Reply) на письмо."""
+        reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+        with self._alock:
+            ap = None
+            if reply_to:
+                ap = next((a for a in self.approvals.values() if reply_to in a.msg_ids), None)
+            if ap is None and self._editing:
+                ap = self.approvals.get(self._editing)
+            if ap is None:
+                return False
+            self._editing = None
+        ap.text, ap.edited, ap.action = text.strip(), True, "edited"
+        ap.touched = time.time()
+        ap.event.set()
+        return True
 
     # ---------- приём ----------
     def start_polling(self):
@@ -142,6 +263,9 @@ class TG:
             if not self._mine(cb.get("message", {}).get("chat", {})):
                 return
             kind, _, vid = cb.get("data", "").partition(":")
+            if kind in ("la", "le", "lr", "ls"):
+                self._letter_callback(cb, kind, vid)
+                return
             v = self.store.get(vid) or {"id": vid, "company": "", "employer_id": ""}
             if kind == "bc":
                 if v.get("employer_id"):
@@ -163,6 +287,14 @@ class TG:
         cmd, _, arg = text.partition(" ")
         cmd = cmd.split("@")[0].lower()
         arg = arg.strip()
+        if text and not text.startswith("/") and self._letter_text(msg, text):
+            return
+        if cmd == "/cancel":
+            with self._alock:
+                was = self._editing
+                self._editing = None
+            self.send("Ок, письмо не меняю" if was else "Нечего отменять")
+            return
         mapping = {"/ban_company": "companies", "/ban_title": "title_words",
                    "/ban_word": "description_words", "/ban_vacancy": "vacancy_ids"}
         if cmd in self.commands:
