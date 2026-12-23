@@ -5,8 +5,10 @@ import json
 import logging
 import re
 import threading
+import time
 
 from filters import evaluate
+from letters import LetterRejected, make_letter
 from parsers import Vacancy, fmt_minutes
 from storage import Store
 from telegram_bot import TG, esc
@@ -87,6 +89,67 @@ class Engine:
         """В Telegram + в лог приложения (первая строка)."""
         self.tg.send(html_text, btns)
         self.say(plain(html_text.split("\n")[0]))
+
+    # ---------- согласование письма ----------
+    def approve_letter(self, v: Vacancy, letter: str, src: str, why: list[str]) -> tuple[str, str]:
+        """Шлёт письмо в Telegram и ждёт решения. Бросает LetterRejected, если отправлять не надо."""
+        lc = self.cfg.get("letter") or {}
+        if not lc.get("approve"):
+            return letter, src
+        if not self.tg or not self.tg.enabled:
+            self.say("⚠️ Согласование писем включено, но Telegram не настроен — отправляю без согласования")
+            return letter, src
+        timeout = max(1, int(lc.get("approve_timeout_min", 30))) * 60
+        on_timeout = lc.get("approve_on_timeout", "skip")
+        head = card(v, "📝 Согласуй письмо:", why)
+        key = f"{v.id}_{int(time.time()) % 1000000}"
+        ap = self.tg.ask_letter(key, head, letter)
+        if ap is None:
+            self.say(f"⚠️ Не удалось прислать письмо в Telegram ({self.tg.last_error}) — "
+                     "пропускаю вакансию, вернусь к ней в следующий раз")
+            raise LetterRejected("stop", "не удалось прислать письмо на согласование")
+        self.say(f"📝 Жду согласования письма в Telegram: {v.title}")
+        try:
+            while True:
+                while not ap.event.is_set():
+                    if self.stop.is_set() or (self.hh and self.hh._idle(1)):
+                        self.tg.close_letter(ap, f"⏹ Остановлено — отклик на «{esc(v.title)}» не отправлен")
+                        raise LetterRejected("stop", "остановлено во время согласования письма")
+                    if not self.hh:
+                        time.sleep(1)
+                    if time.time() - ap.touched > timeout:
+                        break
+                if not ap.event.is_set():   # время вышло
+                    mins = timeout // 60
+                    if on_timeout == "send":
+                        self.tg.close_letter(ap, f"⌛ Ответа не было {mins} мин — отправил письмо как есть: "
+                                                 f"<b>{esc(v.title)}</b>")
+                        return ap.text, src
+                    self.tg.close_letter(ap, f"⌛ Ответа не было {mins} мин — пропустил "
+                                             f"<b>{esc(v.title)}</b>. Можно откликнуться вручную: {v.url}")
+                    raise LetterRejected("manual", f"письмо не согласовано за {mins} мин")
+                if ap.action == "send":
+                    self.tg.close_letter(ap)
+                    return ap.text, ("отредактировано тобой" if ap.edited else src)
+                if ap.action == "skip":
+                    self.tg.close_letter(ap, f"⏭ Пропустил <b>{esc(v.title)}</b>")
+                    raise LetterRejected("skipped", "письмо отклонено в Telegram")
+                if ap.action == "regen":
+                    self.say("🔄 Пишу новый вариант письма…")
+                    ap.text, src = make_letter(v, lc)
+                    ap.edited = False
+                    self.tg.repost_letter(ap, "🔄 <b>Новый вариант письма</b> — " + esc(v.title))
+                    continue
+                if ap.action == "edited":
+                    self.tg.repost_letter(ap, "✏️ <b>Письмо обновлено</b> — " + esc(v.title)
+                                          + "\nОтправить так?")
+                    continue
+                ap.event.clear()
+        except LetterRejected:
+            raise
+        except Exception:
+            self.tg.close_letter(ap)
+            raise
 
     # ---------- браузер ----------
     def _open(self, headless: bool | None = None):
@@ -264,7 +327,24 @@ class Engine:
                     hh.pause()
                     continue
 
+                hh.letter_approver = (lambda vv, lt, src, _why=why:
+                                      self.approve_letter(vv, lt, src, _why))
                 res = hh.apply(v, letter_cfg, resume_title)
+                hh.letter_approver = None
+                if res.status == "rejected":
+                    if res.letter_src == "stop":
+                        self.say(f"⏹ {v.title} — {res.detail}")
+                    elif res.letter_src == "manual":
+                        store.save(v, "manual", why, [res.detail])
+                        manual += 1
+                        self.say(f"✋ {v.title} — {res.detail}")
+                    else:
+                        store.save(v, "skipped", why, [res.detail])
+                        skipped["письмо отклонено"] = skipped.get("письмо отклонено", 0) + 1
+                        self.say(f"⏭ {v.title} — {res.detail}")
+                    self.on_event()
+                    hh.pause()
+                    continue
                 if res.status == "applied":
                     store.save(v, "applied", why, letter=res.letter)
                     done_now += 1

@@ -111,3 +111,86 @@ def test_resume_profile():
 
     # шаблон от нейросети чистится
     assert pfr.safe_template("Привет {title} {oops} {") == "Привет {title} oops"
+
+
+def test_letter_approval_flow(tmp_path, monkeypatch):
+    """Письмо на согласование: кнопки, правка ответом, отправка."""
+    import threading
+    import time
+    import telegram_bot
+    from engine import Engine
+    from letters import LetterRejected
+    from parsers import Vacancy
+    from storage import Store
+
+    sent = []
+
+    class R:
+        ok, status_code, text = True, 200, ""
+
+        def __init__(self, mid):
+            self.mid = mid
+
+        def json(self):
+            return {"result": {"message_id": self.mid}}
+
+    def fake_post(url, json=None, timeout=None):
+        sent.append((url.rsplit("/", 1)[-1], json))
+        return R(100 + len(sent))
+
+    monkeypatch.setattr(telegram_bot.requests, "post", fake_post)
+    store = Store(str(tmp_path / "t.db"))
+    tg = telegram_bot.TG("1:x", "42", store)
+    cfg = {"letter": {"approve": True, "approve_timeout_min": 1, "mode": "template",
+                      "template": "Шаблон {title}"}}
+    eng = Engine(cfg, store, tg)
+    v = Vacancy(id="7", url="https://hh.kz/vacancy/7", title="Python", company="ACME", description="")
+    chat = {"id": 42, "type": "private"}
+
+    def press(data):
+        tg._handle({"callback_query": {"id": "c", "data": data, "message": {"chat": chat}}})
+
+    # 1) правка ответом на письмо, потом «Отправить»
+    out = {}
+    t = threading.Thread(target=lambda: out.update(r=eng.approve_letter(v, "Черновик", "шаблон", ["ok"])))
+    t.start()
+    for _ in range(50):
+        if tg.approvals:
+            break
+        time.sleep(0.05)
+    ap = next(iter(tg.approvals.values()))
+    assert "Черновик" in sent[-1][1]["text"]
+    tg._handle({"message": {"chat": chat, "text": "Мой текст",
+                            "reply_to_message": {"message_id": ap.msg_ids[0]}}})
+    for _ in range(50):
+        if ap.msg_ids and "Мой текст" in sent[-1][1].get("text", ""):
+            break
+        time.sleep(0.05)
+    press(f"la:{ap.key}")
+    t.join(5)
+    assert out["r"] == ("Мой текст", "отредактировано тобой")
+    assert not tg.approvals
+
+    # 2) «Пропустить» -> LetterRejected
+    err = {}
+
+    def run2():
+        try:
+            eng.approve_letter(v, "Черновик", "шаблон", ["ok"])
+        except LetterRejected as e:
+            err["e"] = e
+    t = threading.Thread(target=run2)
+    t.start()
+    for _ in range(50):
+        if tg.approvals:
+            break
+        time.sleep(0.05)
+    press(f"ls:{next(iter(tg.approvals))}")
+    t.join(5)
+    assert err["e"].status == "skipped"
+
+    # 3) согласование выключено — письмо уходит без вопросов
+    cfg["letter"]["approve"] = False
+    n = len(sent)
+    assert eng.approve_letter(v, "X", "шаблон", []) == ("X", "шаблон")
+    assert len(sent) == n
