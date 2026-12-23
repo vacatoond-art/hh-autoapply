@@ -953,6 +953,25 @@ class MainWindow(QMainWindow):
         fl.addRow("", b_res)
         fl.addRow("", hint("Прочитаю резюме и сам заполню имя, навыки, «о себе» и шаблон письма."))
         fl.addRow("Когда писать письмо:", self.cb_letter_send)
+        self.chk_approve = QCheckBox("Присылать письмо в Telegram на согласование перед отправкой")
+        fl.addRow("", self.chk_approve)
+        ap_row = QHBoxLayout()
+        self.sp_approve_wait = spin(1, 1440, 5, " мин")
+        self.cb_approve_timeout = combo([("пропустить вакансию", "skip"), ("отправить письмо как есть", "send")])
+        ap_row.addWidget(QLabel("Ждать ответа до"))
+        ap_row.addWidget(self.sp_approve_wait)
+        ap_row.addWidget(QLabel("потом"))
+        ap_row.addWidget(self.cb_approve_timeout)
+        ap_row.addStretch()
+        self.w_approve = QWidget()
+        self.w_approve.setLayout(ap_row)
+        ap_row.setContentsMargins(0, 0, 0, 0)
+        fl.addRow("", self.w_approve)
+        fl.addRow("", hint("В Telegram придёт вакансия и письмо с кнопками: ✅ Отправить, ✏️ Изменить, "
+                           "🔄 Переписать, ⏭ Пропустить. Поправить письмо можно и просто ответом (Reply) "
+                           "на него. Пока ждём ответа, программа стоит на этой вакансии. "
+                           "Пропущенные по времени попадают в «Историю» как «Вручную»."))
+        self.chk_approve.toggled.connect(self.w_approve.setEnabled)
         fl.addRow("Кто пишет письмо:", ai_row)
         fl.addRow("Имя (подпись):", self.ed_name)
         fl.addRow("Мои навыки:", self.ed_skills)
@@ -1304,6 +1323,10 @@ class MainWindow(QMainWindow):
 
         L = c["letter"]
         set_combo(self.cb_letter_send, L.get("send", "required"))
+        self.chk_approve.setChecked(bool(L.get("approve", False)))
+        self.sp_approve_wait.setValue(int(L.get("approve_timeout_min", 30)))
+        set_combo(self.cb_approve_timeout, L.get("approve_on_timeout", "skip"))
+        self.w_approve.setEnabled(self.chk_approve.isChecked())
         self.ed_name.setText(L.get("my_name", ""))
         self.ed_skills.setText(join_csv(L.get("my_skills")))
         self.ed_template.setPlainText(L.get("template", ""))
@@ -1358,6 +1381,9 @@ class MainWindow(QMainWindow):
         f["description_exclude"] = split_csv(self.ed_desc_ex.text())
         c["letter"].update({
             "send": self.cb_letter_send.currentData(),
+            "approve": self.chk_approve.isChecked(),
+            "approve_timeout_min": self.sp_approve_wait.value(),
+            "approve_on_timeout": self.cb_approve_timeout.currentData(),
             "my_name": self.ed_name.text().strip(), "my_skills": split_csv(self.ed_skills.text()),
             "template": self.ed_template.toPlainText(), "about": self.ed_about.toPlainText()})
         c["telegram"] = {"bot_token": self.ed_token.text().strip(), "chat_id": self.ed_chat.text().strip(),
